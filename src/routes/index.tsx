@@ -115,7 +115,7 @@ function Home() {
 
   const [checkoutProducts,setCheckoutProducts]=useState<Array<{id:string;name:string;currency:string}>>([]);
   const [chosenProduct,setChosenProduct]=useState("");
-  const [checkoutStats,setCheckoutStats]=useState<{product_pie:Array<{name:string;value:number}>;payment_pie:Array<{name:string;value:number}>;approved_count:number;revenue_by_currency:Record<string,number>}|null>(null);
+  const [checkoutStats,setCheckoutStats]=useState<{product_pie:Array<{name:string;value:number}>;payment_pie:Array<{name:string;value:number}>;approved_count:number;revenue_by_currency:Record<string,number>;pending_count?:number;pending_by_currency?:Record<string,number>}|null>(null);
   const [selectedAccount, setSelectedAccount] = useState("");
 
   const [alertsOn,setAlertsOn]=useState(true),[alertsEdit,setAlertsEdit]=useState(false),[alertsCap,setAlertsCap]=useState(10),[alertsPct,setAlertsPct]=useState(80),[alertsCount,setAlertsCount]=useState(5),[alertsLevel,setAlertsLevel]=useState<"campaign"|"adset"|"ad">("ad");
@@ -675,6 +675,11 @@ function Home() {
   <span className="text-slate-500">Os dados podem ter atraso de processamento na Meta.</span>
 </div>
 {preferencesError&&<p role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">{preferencesError}</p>}
+          <section className="rounded-xl border border-amber-200 bg-white p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-sm font-semibold text-amber-800">Pagamentos pendentes</h2><button type="button" className="text-xs font-semibold text-blue-700" onClick={()=>{setPage("Integrações");setIntegration("Produtos e Webhooks");}}>Consultar pagamentos</button></div>
+            <div className="mt-2 flex flex-wrap items-baseline gap-x-6 gap-y-2"><div><div className="text-2xl font-bold tabular-nums text-amber-700">{hide?"••••":checkoutStats?.pending_count==null?"—":checkoutStats.pending_count.toLocaleString("pt-BR")}</div><div className="text-xs text-slate-500">Pedidos aguardando pagamento</div></div><div><div className="text-lg font-bold tabular-nums text-slate-800">{hide?"••••":checkoutStats?.pending_count==null?"—":Object.entries(checkoutStats.pending_by_currency||{}).map(([cur,value])=>new Intl.NumberFormat("pt-BR",{style:"currency",currency:cur}).format(value)).join(" · ")||"0"}</div><div className="text-xs text-slate-500">Valor potencial (moeda original)</div></div></div>
+            <p className="mt-2 text-xs text-slate-500">Checkout · produto e período selecionados, todas as contas. Não compõe faturamento nem compras aprovadas. {checkoutStats?.pending_count==null?"Dados indisponíveis no momento.":""}</p>
+          </section>
           <TrackupDashboard
   summary={visibleAccounts.some(a=>a.id===selectedAccount)?summary:null}
   accountId={visibleAccounts.some(a=>a.id===selectedAccount)?selectedAccount:""}
