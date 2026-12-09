@@ -22,6 +22,9 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
  const [externalId,setExternalId]=useState("");
  const [providerSecret,setProviderSecret]=useState("");
  const [secretsByConnection,setSecretsByConnection]=useState<Record<string,string>>({});
+ const [externalByConnection,setExternalByConnection]=useState<Record<string,string>>({});
+ const selectedConnections=connections.filter(c=>c.product_id===productId);
+ const availablePlatforms=platforms.filter(p=>!selectedConnections.some(c=>c.platform===p.id));
  const [pixelId,setPixelId]=useState("");
  const [capiToken,setCapiToken]=useState("");
  const [testEventCode,setTestEventCode]=useState("");
@@ -117,15 +120,20 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
  };
  const adParams="?utm_source=facebook&utm_medium=paid&utm_campaign={{campaign.name}}&utm_content={{ad.name}}&campaign_id={{campaign.id}}&adset_id={{adset.id}}&ad_id={{ad.id}}";
  const installCode=productId?'<script async src="https://painelpessoallow.lovable.app/trackup-site.js?product='+encodeURIComponent(productId)+'"></script>':"";
- const createConnection=async()=>{
+ const createConnection=async(chosenPlatform=platform)=>{
   if(!productId)return;
   setBusy(true);setError("");setFeedback("");
   try{
-   await fetchApi("create_connection",{product_id:productId,platform,external_product_id:externalId.trim(),provider_secret:providerSecret.trim()});
+   await fetchApi("create_connection",{product_id:productId,platform:chosenPlatform,external_product_id:chosenPlatform===platform?externalId.trim():"",provider_secret:chosenPlatform===platform?providerSecret.trim():""});
    setExternalId("");setProviderSecret("");
    await refresh();setFeedback("URL exclusiva criada. Cadastre-a na plataforma e informe o token de validação, quando exigido.");
   }catch(e){setError(e instanceof Error?e.message:"Falha ao criar webhook.");}
   finally{setBusy(false);}
+ };
+ const saveExternalId=async(c:Connection)=>{
+  setBusy(true);setError("");setFeedback("");
+  try{await fetchApi("set_external_product_id",{id:c.id,external_product_id:(externalByConnection[c.id]??c.external_product_id??"").trim()});await refresh();setFeedback("ID externo atualizado. A URL do webhook continua a mesma.");}
+  catch(e){setError(e instanceof Error?e.message:"Falha ao atualizar ID externo.");}finally{setBusy(false);}
  };
  const saveProviderSecret=async(c:Connection)=>{
   const value=(secretsByConnection[c.id]||"").trim();
@@ -147,7 +155,7 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
  const inputClass="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500";
  return <div className="space-y-5">
   <div className="flex flex-wrap items-start justify-between gap-3">
-   <div><h2 className="text-lg font-semibold text-[#102142]">Integração de vendas por produto</h2><p className="mt-1 text-sm text-slate-500">Uma conexão exclusiva por produto e plataforma. Eventos de aprovação, pendência, reembolso e chargeback alimentam o TrackUp.</p><p className="mt-2 inline-flex items-center gap-1 rounded-lg bg-green-50 px-2 py-1 text-xs font-medium text-green-800"><ShieldCheck size={14}/>Produtos, URLs, Hottok e Pixel ficam guardados com segurança no Supabase, mesmo após fechar o TrackUp.</p></div>
+   <div><h2 className="text-lg font-semibold text-[#102142]">Integração de vendas por produto</h2><p className="mt-1 text-sm text-slate-500">Vários checkouts por produto, com uma URL exclusiva para cada plataforma e um único Pixel. Eventos de aprovação, pendência, reembolso e chargeback alimentam o TrackUp.</p><p className="mt-2 inline-flex items-center gap-1 rounded-lg bg-green-50 px-2 py-1 text-xs font-medium text-green-800"><ShieldCheck size={14}/>Produtos, URLs, Hottok e Pixel ficam guardados com segurança no Supabase, mesmo após fechar o TrackUp.</p></div>
    <button onClick={()=>void refresh()} disabled={busy||!session} className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold"><RefreshCw size={15}/>Atualizar</button>
   </div>
   {!session&&<p className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">Faça login com seu Facebook pessoal em Integrações → Facebook Ads antes de cadastrar produtos.</p>}
@@ -162,15 +170,21 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
    </div>
   </section>
   <section className="rounded-xl border border-[#dae3f2] bg-white p-4 sm:p-5">
-   <div className="mb-4 flex items-center gap-2"><span className="rounded-full bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700">2</span><h3 className="font-semibold">Vincular produto à plataforma</h3></div>
+   <div className="mb-4 flex items-center gap-2"><span className="rounded-full bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700">2</span><h3 className="font-semibold">Adicionar checkouts ao produto</h3></div>
    <div className="grid gap-3 sm:grid-cols-2">
     <label className="text-xs text-slate-500">Produto cadastrado<select className={inputClass} value={productId} onChange={e=>setProductId(e.target.value)}><option value="">Selecione um produto</option>{products.map(p=><option key={p.id} value={p.id}>{p.name} ({p.currency})</option>)}</select></label>
-    <label className="text-xs text-slate-500">Plataforma<select className={inputClass} value={platform} onChange={e=>{setPlatform(e.target.value);setProviderSecret("");}}>{platforms.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
-    <label className="text-xs text-slate-500">ID do produto na plataforma (opcional)<input className={inputClass} value={externalId} onChange={e=>setExternalId(e.target.value)} placeholder="Identificador oficial do checkout"/></label>
+    <label className="text-xs text-slate-500">Checkout a adicionar<select className={inputClass} value={platform} onChange={e=>{setPlatform(e.target.value);setProviderSecret("");setExternalId("");}}>{platforms.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+    <label className="text-xs text-slate-500">ID do produto na plataforma (opcional)<input className={inputClass} value={externalId} onChange={e=>setExternalId(e.target.value)} placeholder="Deixe vazio se o checkout não fornece ID"/></label>
     <label className="text-xs text-slate-500">{platform==="hotmart"?"Hottok da Hotmart":platform==="cakto"?"Chave secreta do webhook Cakto":platform==="wiven"?"Token de validação da Wiven":"Token adicional (opcional)"}<input className={inputClass} type="password" autoComplete="off" value={providerSecret} onChange={e=>setProviderSecret(e.target.value)} placeholder={platform==="hotmart"?"Pode deixar vazio e informar depois":platform==="cakto"||platform==="wiven"?"Pode deixar vazio e informar depois":"Opcional para esta plataforma"}/></label>
    </div>
-   <p className="mt-3 text-xs leading-5 text-slate-500">{platform==="cakto"?"Você pode criar a URL primeiro e informar depois a chave secreta do webhook Cakto.":platform==="hotmart"?"Primeiro gere a URL sem Hottok, cadastre-a na Hotmart e depois volte para informar o Hottok na conexão criada.":platform==="wiven"?"Wiven: gere a URL, cadastre o webhook para um único produto e volte para informar o token de validação. As vendas são registradas; o envio CAPI está pendente de revisão de privacidade.":platform==="vega"?"Vega: use a URL exclusiva como segredo de acesso; a documentação consultada não confirmou cabeçalho de assinatura para o webhook.":"Outra plataforma: o formato do evento precisará ser compatível ou ter um adaptador próprio."}</p>
-   <button disabled={!session||busy||!productId} onClick={()=>void createConnection()} className="mt-4 flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-40"><Link2 size={16}/>Gerar webhook exclusivo</button>
+   <p className="mt-3 text-xs leading-5 text-slate-500">{platform==="cakto"?"Você pode criar a URL primeiro e informar depois a chave secreta do webhook Cakto.":platform==="hotmart"?"Primeiro gere a URL sem Hottok, cadastre-a na Hotmart e depois volte para informar o Hottok na conexão criada.":platform==="wiven"?"Wiven: gere a URL, cadastre o webhook para um único produto e volte para informar o token de validação. Cada checkout usa o mesmo Pixel do produto. CAPI Wiven habilitada somente para MEC - BR; demais produtos sujeitos a revisão.":platform==="vega"?"Vega: use a URL exclusiva como segredo de acesso; a documentação consultada não confirmou cabeçalho de assinatura para o webhook.":"Outra plataforma: o formato do evento precisará ser compatível ou ter um adaptador próprio."}</p>
+   <button disabled={!session||busy||!productId||selectedConnections.some(c=>c.platform===platform&&!externalId.trim())} onClick={()=>void createConnection()} className="mt-4 flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-40"><Link2 size={16}/>Adicionar checkout e gerar webhook</button>
+   {productId&&<div className="mt-4 rounded-lg border border-blue-200 bg-blue-50/50 p-3">
+    <div className="flex flex-wrap items-center justify-between gap-2"><strong className="text-sm">Checkouts deste produto ({selectedConnections.length})</strong><span className="text-xs text-slate-600">Mesmo Pixel · webhooks separados</span></div>
+    <div className="mt-2 flex flex-wrap gap-2">{selectedConnections.map(c=><span key={c.id} className="rounded-md border bg-white px-2 py-1 text-xs">{platforms.find(p=>p.id===c.platform)?.name||c.platform} · {c.enabled?"Ativo":"Desativado"}</span>)}{!selectedConnections.length&&<span className="text-xs text-slate-500">Nenhum checkout vinculado</span>}</div>
+    <div className="mt-3 flex flex-wrap gap-2">{availablePlatforms.map(p=><button key={p.id} type="button" disabled={!session||busy} onClick={()=>{setPlatform(p.id);setExternalId("");setProviderSecret("");}} className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-semibold text-blue-800 disabled:opacity-40"><Plus size={14}/>Adicionar {p.name}</button>)}</div>
+    <p className="mt-2 text-xs text-slate-500">Escolha outro checkout acima e clique em Adicionar checkout e gerar webhook. Não é necessário criar outro produto ou Pixel.</p>
+   </div>}
   </section>
   <section className="rounded-xl border border-[#dae3f2] bg-white p-4 sm:p-5">
    <div className="mb-4 flex items-center gap-2"><span className="rounded-full bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700">3</span><h3 className="font-semibold">Pixel Meta + API de Conversões (CAPI)</h3></div>
@@ -226,6 +240,7 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
        <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-600"><input type="checkbox" checked={c.enabled} onChange={()=>void toggle(c)} disabled={busy} className="h-4 w-4 accent-blue-600"/>{c.enabled?"Ativo":"Desativado"}</label>
       </div>
       <div className="flex items-center gap-2"><input className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 p-2 font-mono text-[11px]" value={c.webhook_url||""} readOnly aria-label="URL exclusiva do webhook"/><button className="flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold" onClick={()=>c.webhook_url&&void copyValue(c.webhook_url,"webhook-"+c.id)} disabled={!c.webhook_url}><Copy size={14}/>{copiedKey==="webhook-"+c.id?"Copiado!":"Copiar"}</button></div>
+      <div className="mt-3 flex flex-wrap items-end gap-2"><label className="min-w-40 flex-1 text-xs text-slate-500">ID externo (opcional)<input className={inputClass} value={externalByConnection[c.id]??c.external_product_id??""} onChange={e=>setExternalByConnection(old=>({...old,[c.id]:e.target.value}))} placeholder="Vazio se não houver ID"/></label><button type="button" disabled={busy} onClick={()=>void saveExternalId(c)} className="rounded-lg border px-3 py-2 text-xs font-semibold disabled:opacity-40">Salvar ID</button></div>
       {(c.platform==="hotmart"||c.platform==="cakto"||c.platform==="wiven")&&<div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
         <div className="mb-2 text-xs font-semibold text-slate-700">{c.platform==="hotmart"?"Autenticação Hotmart (Hottok)":c.platform==="wiven"?"Token de validação Wiven":"Segredo do webhook Cakto"} — {c.has_provider_secret?"Configurado":"Pendente"}</div>
         <p className="mb-2 text-[11px] text-slate-500">{c.has_provider_secret?"Você pode substituir a chave salva se necessário.":"Cadastre a URL acima no checkout, obtenha a chave de autenticação e cole aqui para habilitar o processamento seguro."}</p>
