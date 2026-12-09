@@ -19,55 +19,72 @@
   var now=Date.now();
   var session=null;
   try{session=JSON.parse(sessionStorage.getItem(storageKey)||"null");}catch{}
-  if(!session||!session.code||now-(session.created||0)>86400000){
+  var attributionKeys=["utm_source","utm_medium","utm_campaign","utm_content","utm_term","campaign_id","adset_id","ad_id","fbclid"];
+  var incoming={};
+  attributionKeys.forEach(function(k){var v=params.get(k);if(v)incoming[k]=v;});
+  if(!incoming.campaign_id&&params.get("utm_id"))incoming.campaign_id=params.get("utm_id");
+  // A new ad click starts a fresh attribution session, rather than mixing campaigns.
+  var previous=session&&session.attribution||{};
+  var changed=!!(incoming.fbclid&&previous.fbclid&&incoming.fbclid!==previous.fbclid)||
+    ["campaign_id","adset_id","ad_id"].some(function(k){return incoming[k]&&previous[k]&&incoming[k]!==previous[k];});
+  if(!session||!session.code||now-(session.created||0)>86400000||changed){
     var arr=new Uint8Array(16);crypto.getRandomValues(arr);
     session={code:Array.from(arr,function(x){return x.toString(16).padStart(2,"0");}).join(""),created:now};
   }
-  try{sessionStorage.setItem(storageKey,JSON.stringify(session));}catch{}
+  session.attribution=Object.assign({},session.attribution||{},incoming);
   function cookie(name){
     var match=document.cookie.match(new RegExp("(?:^|;\\s*)"+name+"=([^;]*)"));
     try{return match?decodeURIComponent(match[1]):"";}catch{return "";}
   }
-  var fbclid=params.get("fbclid")||"";
-  var fbc=cookie("_fbc")||(fbclid?"fb.1."+now+"."+fbclid:"");
+  var fbclid=session.attribution.fbclid||"";
+  function compatibleFbc(value){return value&&(!fbclid||value.split(".").slice(3).join(".")===fbclid)?value:"";}
+  var fbc=compatibleFbc(cookie("_fbc"))||compatibleFbc(session.fbc)||(fbclid?"fb.1."+now+"."+fbclid:"");
+  session.fbc=fbc;
+  try{sessionStorage.setItem(storageKey,JSON.stringify(session));}catch{}
   var utmNames=["utm_source","utm_medium","utm_campaign","utm_content","utm_term"];
-  var tracked={};
-  utmNames.forEach(function(n){tracked[n]=params.get(n)||"";});
-  // Meta URL macro IDs are reliable only if the advertiser configured them in the ad URL.
-  tracked.campaign_id=params.get("campaign_id")||params.get("utm_id")||"";
-  tracked.adset_id=params.get("adset_id")||"";
-  tracked.ad_id=params.get("ad_id")||"";
+  var tracked=session.attribution;
   // A genuine checkout-link click is recorded by TrackUp and sent to the
   // product's Meta Pixel as InitiateCheckout. Never use a global fbq("track")
   // because a sales page may have other Pixels installed.
   var pixelEventsEnabled=src.searchParams.get("pixel_events")!=="off";
   var configuredPixelId="";
   var pixelReady=false;
-  var pendingCheckoutIC=0;
-  // Every deliberate plan choice is an event. Do not lock another plan after a click.
-  function fireInitiateCheckout(){
+  var pendingCheckoutIC=[];
+  var lastChoice=null;
+  function newEventId(){
+    return typeof crypto.randomUUID==="function"?crypto.randomUUID():Array.from(crypto.getRandomValues(new Uint8Array(16)),function(x){return x.toString(16).padStart(2,"0");}).join("");
+  }
+  function sendPixel(name,data,eventId){
+    if(!pixelEventsEnabled||!configuredPixelId||typeof window.fbq!=="function")return false;
+    try{window.fbq("trackSingle",configuredPixelId,name,data||{},{eventID:eventId});return true;}catch(e){return false;}
+  }
+  function fireInitiateCheckout(entry){
     if(!pixelEventsEnabled)return;
-    if(!pixelReady||!configuredPixelId||typeof window.fbq!=="function"){
-      pendingCheckoutIC+=1;
-      return;
+    if(!pixelReady||!sendPixel("InitiateCheckout",entry.data,entry.id)){
+      if(pendingCheckoutIC.length<20)pendingCheckoutIC.push(entry);
     }
-    try{
-      window.fbq("trackSingle",configuredPixelId,"InitiateCheckout",{
-        content_ids:[product],content_type:"product"
-      });
-    }catch(e){pendingCheckoutIC+=1;}
   }
-  function recordPlanChoice(){
-    report("checkout_click");
-    fireInitiateCheckout();
+  function recordPlanChoice(options){
+    options=options&&typeof options==="object"?options:{};
+    var target=typeof options.url==="string"?options.url:"";
+    var time=Date.now();
+    if(lastChoice&&time-lastChoice.time<400&&(!target||!lastChoice.target||target===lastChoice.target))return lastChoice.id;
+    var entry={id:newEventId(),data:{content_ids:[product],content_type:"product",num_items:1}};
+    var currency=String(options.currency||"").toUpperCase();
+    if(options.value!==undefined&&options.value!==null&&options.value!==""&&Number.isFinite(Number(options.value))&&Number(options.value)>=0&&/^[A-Z]{3}$/.test(currency)){
+      entry.data.value=Number(options.value);entry.data.currency=currency;
+    }
+    lastChoice={time:time,target:target,id:entry.id};
+    report("checkout_click",entry.id);
+    fireInitiateCheckout(entry);
+    return entry.id;
   }
-  // The basic-plan button opens a modal instead of an external link.
-  // Expose a narrow API for that button without recording twice for checkout links.
+  // Legacy API: call only when a real checkout is initiated, not for price scroll or informational modal.
   window.trackupPlanChoice=window.trackupPlanChoice||{};
   window.trackupPlanChoice[product]=recordPlanChoice;
-  function report(event){
-    var body={event:event,visit_code:session.code,landing_url:location.origin+location.pathname,
-      fbp:cookie("_fbp"),fbc:cookie("_fbc")||fbc,fbclid:fbclid,
+  function report(event,eventId){
+    var body={event:event,event_id:eventId,visit_code:session.code,landing_url:location.origin+location.pathname,
+      fbp:cookie("_fbp"),fbc:compatibleFbc(cookie("_fbc"))||fbc,fbclid:fbclid,
       utm_source:tracked.utm_source,utm_medium:tracked.utm_medium,utm_campaign:tracked.utm_campaign,
       utm_content:tracked.utm_content,utm_term:tracked.utm_term,
       campaign_id:tracked.campaign_id,adset_id:tracked.adset_id,ad_id:tracked.ad_id};
@@ -89,13 +106,12 @@
     if(h.indexOf("vega")!==-1||h==="checkout.evangelhokids.cloud")return "vega";
     return "";
   }
-  function tagCheckout(anchor){
-    if(!anchor||!anchor.href)return;
+  function checkoutUrl(raw){
     var url;
-    try{url=new URL(anchor.href,location.href);}catch{return;}
-    if(!/^https?:$/.test(url.protocol))return;
+    try{url=new URL(raw,location.href);}catch{return null;}
+    if(!/^https?:$/.test(url.protocol))return null;
     var mode=provider(url);
-    if(!mode)return;
+    if(!mode)return null;
     var value="tu_"+session.code;
     if(mode==="hotmart"){
       url.searchParams.set("xcod",value);
@@ -105,10 +121,21 @@
       url.searchParams.set("src",value);
     }
     utmNames.forEach(function(k){if(tracked[k]&&!url.searchParams.has(k))url.searchParams.set(k,tracked[k]);});
+    ["campaign_id","adset_id","ad_id"].forEach(function(k){if(tracked[k]&&!url.searchParams.has(k))url.searchParams.set(k,tracked[k]);});
     if(fbclid&&!url.searchParams.has("fbclid"))url.searchParams.set("fbclid",fbclid);
-    anchor.href=url.toString();
-    anchor.dataset.trackupCheckout="1";
+    return url.toString();
   }
+  function tagCheckout(anchor){
+    if(!anchor||!anchor.href)return null;
+    var tagged=checkoutUrl(anchor.href);
+    if(!tagged){delete anchor.dataset.trackupCheckout;return null;}
+    if(anchor.href!==tagged)anchor.href=tagged;
+    anchor.dataset.trackupCheckout="1";
+    return tagged;
+  }
+  // Explicit helper for a checkout opened by JavaScript; only recognized providers are tagged.
+  window.trackupCheckoutUrl=window.trackupCheckoutUrl||{};
+  window.trackupCheckoutUrl[product]=function(raw){return checkoutUrl(raw)||raw;};
   function scan(){
     Array.prototype.forEach.call(document.querySelectorAll('a[href]'),tagCheckout);
   }
@@ -116,16 +143,17 @@
   document.addEventListener("click",function(e){
     var a=e.target&&e.target.closest&&e.target.closest("a[href]");
     if(!a)return;
-    tagCheckout(a);
-    if(a.dataset.trackupCheckout==="1" && !e.defaultPrevented){
-      recordPlanChoice();
+    var tagged=tagCheckout(a);
+    if(tagged&&!e.defaultPrevented&&e.button===0){
+      recordPlanChoice({url:tagged,value:a.dataset.trackupValue,currency:a.dataset.trackupCurrency});
     }
   },true);
   if("MutationObserver"in window){
     var observer=new MutationObserver(function(){scan();});
-    observer.observe(document.documentElement,{childList:true,subtree:true});
+    observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["href"]});
   }
-  report("page_view");
+  var pageEventId=newEventId();
+  report("page_view",pageEventId);
   // Associate the product with its configured Meta Pixel, then flush any IC
   // click that happened before the asynchronous Pixel configuration loaded.
   // No Facebook Purchase is sent by this browser-side checkout click.
@@ -154,21 +182,18 @@
       initialized[id]=true;
       window.fbq("init",id);
     }
-    window.fbq("trackSingle",id,"PageView");
-    window.fbq("trackSingle",id,"ViewContent",{content_ids:[product],content_type:"product"});
+    sendPixel("PageView",{},pageEventId);
+    sendPixel("ViewContent",{content_ids:[product],content_type:"product"},newEventId());
     pixelReady=true;
-    while(pendingCheckoutIC>0){
-      pendingCheckoutIC-=1;
-      fireInitiateCheckout();
-    }
+    // Drain a snapshot: a throwing fbq must not cause an infinite loop.
+    var queued=pendingCheckoutIC.splice(0);
+    queued.forEach(fireInitiateCheckout);
   }
-  // Public pixel ID supplied by the landing page lets IC fire without waiting
-  // for the remote product-configuration request.
-  var earlyPixel=pixelEventsEnabled?(src.searchParams.get("pixel")||""):"";
-  if(/^\d{8,30}$/.test(earlyPixel))initializePixel(earlyPixel);
+  // Only the server-side enabled pixel configuration is authoritative.
+  // A URL parameter must not override a disabled or different product pixel.
   fetch(api,{method:"GET"}).then(function(r){return r.ok?r.json():null;}).then(function(cfg){
     if(!cfg||!cfg.pixel_id||!/^\d{8,30}$/.test(cfg.pixel_id))return;
     if(pixelEventsEnabled&&!pixelReady)initializePixel(String(cfg.pixel_id));
-    setTimeout(function(){report("page_view");},1800);
+    setTimeout(function(){report("page_view",pageEventId);},1800);
   }).catch(function(){});
 })();
