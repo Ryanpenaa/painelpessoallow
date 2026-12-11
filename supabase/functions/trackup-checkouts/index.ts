@@ -167,7 +167,7 @@ async function sendCapiSale(sale:any,ctx:any){
  if(source?.user_agent||ctx.user_agent)userData.client_user_agent=source?.user_agent||ctx.user_agent;
  if(source?.ip_encrypted)try{userData.client_ip_address=await decrypt(source.ip_encrypted);}catch{}
  if(!userData.client_ip_address&&ctx.user_ip)userData.client_ip_address=ctx.user_ip;
- if(ctx.email&&normalizePII(ctx.email))userData.em=[await hashPII(ctx.email)];
+ if(ctx.email&&text(ctx.email).trim())userData.em=[await sha(text(ctx.email).trim().toLowerCase())];
  const phoneDigits=text(ctx.phone).replace(/\D/g,"");
  if(phoneDigits)userData.ph=[await sha(phoneDigits)];
  for(const [sourceKey,metaKey] of [["first_name","fn"],["last_name","ln"],["city","ct"],["state","st"],["zip","zp"],["country","country"],["external_id","external_id"]] as const){
@@ -184,6 +184,10 @@ async function sendCapiSale(sale:any,ctx:any){
   client_ip_address:!!userData.client_ip_address,client_user_agent:!!userData.client_user_agent,country:!!userData.country,ct:!!userData.ct,st:!!userData.st,zp:!!userData.zp,
   event_source_url:!!event.event_source_url,visit_match:!!source};
  await db.from("trackup_meta_deliveries").update({match_coverage:coverage}).eq("sale_id",sale.id);
+ if(!userData.client_user_agent||!event.event_source_url){
+  await db.from("trackup_meta_deliveries").update({status:"failed",last_response:"CAPI website event sem client_user_agent ou event_source_url; envio bloqueado."}).eq("sale_id",sale.id);
+  return {sent:false,reason:"Dados obrigatórios de evento web ausentes"};
+ }
  // Campaign IDs are stored for TrackUp reporting; Meta attributes the Purchase using user_data.
  const payload:any={data:[event]};
  if(pixel.test_event_code)payload.test_event_code=pixel.test_event_code;
