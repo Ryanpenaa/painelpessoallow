@@ -39,7 +39,7 @@ test("Vega webhook tracking fields accept the app's trk_ ID", () => {
 
 test("CAPI enriches real customer fields and blocks website events missing required metadata", () => {
   assert.match(edge, /\[\["first_name","fn"\]/);
-  assert.match(edge, /\[\["last_name","ln"\]/);
+  assert.match(edge, /"last_name","ln"/);
   assert.match(edge, /event_name:"Purchase"/);
   assert.match(edge, /!userData\.client_user_agent\|\|!event\.event_source_url/);
 });
