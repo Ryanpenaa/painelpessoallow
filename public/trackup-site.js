@@ -117,12 +117,13 @@
       .find(function(v){return /^trk_[a-z0-9_]{18,60}$/i.test(v)||/^tu_[a-f0-9]{24,64}$/i.test(v);});
     var value=existingId||"tu_"+session.code;
     if(mode==="hotmart"){
-      url.searchParams.set("xcod",value);
+      if(!url.searchParams.has("xcod"))url.searchParams.set("xcod",value);
     }else if(mode==="cakto"){
-      url.searchParams.set("sck",value);
-    }else{
+      if(!url.searchParams.has("sck"))url.searchParams.set("sck",value);
+    }else if(!url.searchParams.has("src")){
       url.searchParams.set("src",value);
     }
+    if(!url.searchParams.has("trackup_id"))url.searchParams.set("trackup_id",value);
     utmNames.forEach(function(k){if(tracked[k]&&!url.searchParams.has(k))url.searchParams.set(k,tracked[k]);});
     ["campaign_id","adset_id","ad_id"].forEach(function(k){if(tracked[k]&&!url.searchParams.has(k))url.searchParams.set(k,tracked[k]);});
     if(fbclid&&!url.searchParams.has("fbclid"))url.searchParams.set("fbclid",fbclid);
