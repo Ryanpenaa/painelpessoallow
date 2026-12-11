@@ -103,6 +103,7 @@
     var h=url.hostname.toLowerCase();
     if(h==="pay.cakto.com.br"||h.endsWith(".cakto.com.br"))return "cakto";
     if(h==="pay.hotmart.com"||h.endsWith(".hotmart.com"))return "hotmart";
+    if(h==="checkout.wiven.com.br"||h.endsWith(".wiven.com.br"))return "wiven";
     if(h.indexOf("vega")!==-1||h==="checkout.evangelhokids.cloud")return "vega";
     return "";
   }
@@ -112,7 +113,9 @@
     if(!/^https?:$/.test(url.protocol))return null;
     var mode=provider(url);
     if(!mode)return null;
-    var value="tu_"+session.code;
+    var existingId=["click_id","src","sck","xcod"].map(function(k){return url.searchParams.get(k)||"";})
+      .find(function(v){return /^trk_[a-z0-9_]{18,60}$/i.test(v)||/^tu_[a-f0-9]{24,64}$/i.test(v);});
+    var value=existingId||"tu_"+session.code;
     if(mode==="hotmart"){
       url.searchParams.set("xcod",value);
     }else if(mode==="cakto"){
