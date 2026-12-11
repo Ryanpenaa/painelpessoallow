@@ -5,6 +5,8 @@ const endpoint="https://ystxfmrhbqybdilmuzwc.supabase.co/functions/v1/trackup-ch
 type Product={id:string;name:string;currency:string;active:boolean};
 type Connection={id:string;product_id:string;platform:string;external_product_id:string|null;webhook_url:string|null;enabled:boolean;has_provider_secret:boolean;last_event_at:string|null};
 type TrackedSale={id:string;product_name:string;platform:string;status:string;transaction_id:string;payment_method:string;amount:number;currency:string;campaign_id:string|null;utm_campaign:string|null;tracking_visit_code:string|null;meta_delivery:string;created_at:string};
+type CoverageGroup={product_id:string;platform:string;total:number;measured:number;legacy:number;sent:number;failed:number;pending:number;params:Record<string,{present:number;percent:number|null}>};
+const coverageFields=[["fbp","FBP"],["fbc","FBC"],["em","E-mail"],["ph","Telefone"],["fn","Nome"],["ln","Sobrenome"],["external_id","External ID"],["client_ip_address","IP do cliente"],["client_user_agent","User Agent"],["country","País"],["ct","Cidade"],["st","Estado"],["zp","CEP"],["event_source_url","URL do evento"],["visit_match","Visita vinculada"]];
 const platforms=[{id:"cakto",name:"Cakto"},{id:"hotmart",name:"Hotmart"},{id:"vega",name:"Vega Checkout"},{id:"wiven",name:"Wiven"},{id:"other",name:"Outra plataforma"}];
 export default function CheckoutIntegrations({session}:{session:string|null}){
  const [products,setProducts]=useState<Product[]>([]);
@@ -15,6 +17,8 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
  const saleStatusLabels:Record<string,string>={approved:"Aprovado",pending:"Pagamento pendente",refused:"Recusado",refunded:"Reembolsado",chargeback:"Chargeback",canceled:"Cancelado"};
  const [visitStats,setVisitStats]=useState<{visits:number;checkout_visits:number;note:string}|null>(null);
  const [visitStatsBusy,setVisitStatsBusy]=useState(false);
+ const [coverageGroups,setCoverageGroups]=useState<CoverageGroup[]>([]);
+ const [coverageBusy,setCoverageBusy]=useState(false);
  const [name,setName]=useState("");
  const [currency,setCurrency]=useState("BRL");
  const [productId,setProductId]=useState("");
@@ -64,10 +68,20 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
    setConnections(data.connections||[]);
    const recent=await fetchApi("recent_sales").catch(()=>({sales:[]}));
    setRecentSales(recent.sales||[]);
+   const coverage=await fetchApi("tracking_diagnostics").catch(()=>({diagnostics:[]}));
+   setCoverageGroups(coverage.diagnostics||[]);
    setProductId(id=>(data.products||[]).some((p:Product)=>p.id===id)?id:(data.products||[])[0]?.id||"");
   }catch(e){setError(e instanceof Error?e.message:"Não foi possível carregar produtos.");}
  };
  useEffect(()=>{if(session)void refresh();else{setProducts([]);setConnections([]);}},[session]);
+ const loadCoverage=async()=>{
+  if(!session)return;
+  setCoverageBusy(true);
+  try{const result=await fetchApi("tracking_diagnostics");setCoverageGroups(result.diagnostics||[]);}
+  catch(e){setError(e instanceof Error?e.message:"Não foi possível carregar o diagnóstico CAPI.");}
+  finally{setCoverageBusy(false);}
+ };
+ const selectedCoverage=coverageGroups.filter(group=>group.product_id===productId);
  const loadVisitStats=async(id:string)=>{
   if(!id||!session){setVisitStats(null);return;}
   setVisitStats(null);setVisitStatsBusy(true);
@@ -229,6 +243,19 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
     <div className="rounded-lg bg-blue-50 p-3"><p className="text-xs text-blue-700">Visitas com clique no checkout</p><p className="mt-1 text-2xl font-bold text-blue-900">{visitStats?.checkout_visits??"—"}</p></div>
    </div>
    <p className="mt-2 text-xs text-slate-500">Os cliques começaram a ser armazenados após a atualização do rastreador. Não representa necessariamente o InitiateCheckout da Meta. Eventos anteriores não podem ser recuperados retroativamente.</p>
+  </section>
+  <section className="rounded-xl border border-[#dae3f2] bg-white p-4 sm:p-5">
+   <div className="mb-3 flex flex-wrap items-center justify-between gap-2"><div><h3 className="font-semibold">Qualidade do rastreamento CAPI</h3><p className="mt-1 text-xs text-slate-500">Cobertura dos dados realmente enviados em Purchase, separada por checkout.</p></div><button type="button" disabled={coverageBusy||!session} onClick={()=>void loadCoverage()} className="rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:opacity-40">{coverageBusy?"Atualizando…":"Atualizar diagnóstico"}</button></div>
+   {!productId?<p className="rounded-lg bg-slate-50 p-4 text-sm text-slate-500">Selecione um produto para visualizar a cobertura.</p>:!selectedCoverage.length?<p className="rounded-lg bg-slate-50 p-4 text-sm text-slate-500">Nenhum envio CAPI registrado para este produto ainda.</p>:<div className="grid gap-4 xl:grid-cols-2">
+    {selectedCoverage.map(group=><div key={group.product_id+group.platform} className="min-w-0 rounded-lg border border-slate-200 p-3">
+     <div className="flex flex-wrap items-center justify-between gap-2"><strong className="capitalize">{platforms.find(p=>p.id===group.platform)?.name||group.platform}</strong><span className="text-xs text-slate-500">{group.sent} enviados · {group.failed} falhas · {group.pending} pendentes</span></div>
+     <p className="mt-1 text-[11px] text-slate-500">{group.measured} compras medidas · {group.legacy} envios antigos sem medição</p>
+     <div className="mt-3 overflow-x-auto"><table className="w-full min-w-[300px] text-left text-xs"><thead className="border-b text-slate-500"><tr><th className="py-2 pr-2">Parâmetro</th><th className="py-2">Cobertura</th></tr></thead><tbody>
+      {coverageFields.map(([key,label])=>{const p=group.params[key];return <tr key={key} className="border-b border-slate-100"><td className="py-1.5 pr-2">{label}</td><td className="py-1.5">{p?.percent===null||!p?"—":p.percent+"% ("+p.present+"/"+group.measured+")"}</td></tr>;})}
+     </tbody></table></div>
+    </div>)}
+   </div>}
+   <p className="mt-3 text-[11px] leading-5 text-slate-500">Os percentuais contam apenas envios registrados após a medição ser ativada. Eventos legados são exibidos separadamente; nenhuma compra antiga foi reenviada. FBP/FBC e PII dependem da disponibilidade de dados reais do checkout e do consentimento aplicável.</p>
   </section>
   <section className="rounded-xl border border-[#dae3f2] bg-white p-4 sm:p-5">
    <h3 className="mb-1 font-semibold">Conexões configuradas</h3>
