@@ -118,7 +118,7 @@ function originTracking(platform:string,raw:any){
   let params=new URLSearchParams();
   try{params=new URL(text(root.checkoutUrl)).searchParams;}catch{}
   const field=(n:string)=>text(props[n]||params.get(n)||"").slice(0,200);
-  const candidate=field("sck")+" "+field("src")+" "+field("xcod")+" "+field("click_id");
+  const candidate=field("sck")+" "+field("src")+" "+field("xcod")+" "+field("click_id")+" "+field("trackup_id");
   const token=candidate.match(/(?:tu_[a-f0-9]{24,64}|trk_[a-z0-9_]{18,60})/i)?.[0]||null;
   const visitCode=token?.toLowerCase().startsWith("tu_")?token.slice(3):token;
   return {visit_code:visitCode,utm_campaign:field("utm_campaign"),campaign_id:field("campaign_id"),adset_id:field("adset_id"),ad_id:field("ad_id")};
@@ -129,7 +129,8 @@ function originTracking(platform:string,raw:any){
  const sck=text(checkout.sck||x.sck||tracking.sck||utms.sck||hm.sck||"");
  const xcod=text(hm.xcod||x.xcod||checkout.xcod||"");
  const clickId=text(checkout.click_id||x.click_id||tracking.click_id||utms.click_id||"");
- const candidate=platform==="hotmart"?xcod||sck||clickId:platform==="cakto"?sck||src||clickId:src||sck||xcod||clickId;
+ const trackupId=text(checkout.trackup_id||x.trackup_id||tracking.trackup_id||utms.trackup_id||"");
+ const candidate=platform==="hotmart"?xcod||sck||clickId||trackupId:platform==="cakto"?sck||src||clickId||trackupId:src||sck||xcod||clickId||trackupId;
  const token=candidate.match(/(?:tu_[a-f0-9]{24,64}|trk_[a-z0-9_]{18,60})/i)?.[0]||null;
  const visitCode=token?.toLowerCase().startsWith("tu_")?token.slice(3):token;
  const checkoutUrl=text(x.checkoutUrl||root.checkoutUrl||"");
