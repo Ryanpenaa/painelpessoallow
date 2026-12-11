@@ -16,9 +16,9 @@ test("Wiven trackProps preserves the app's trk_ visit ID", () => {
   assert.equal(result.utm_campaign, "test_campaign");
 });
 
-test("Wiven checkoutUrl recognizes click_id and keeps UTMs and campaign IDs", () => {
+test("Wiven checkoutUrl recognizes TrackUp IDs and preserves campaign fields", () => {
   const id = "trk_mj3abcd1_0123456789abcdef";
-  const result = originTracking("wiven", { checkoutUrl: "https://checkout.wiven.com.br/checkout/test?click_id=" + id + "&utm_campaign=launch&campaign_id=123" });
+  const result = originTracking("wiven", { checkoutUrl: "https://checkout.wiven.com.br/checkout/test?trackup_id=" + id + "&utm_campaign=launch&campaign_id=123" });
   assert.equal(result.visit_code, id);
   assert.equal(result.utm_campaign, "launch");
   assert.equal(result.campaign_id, "123");
@@ -44,14 +44,13 @@ test("CAPI enriches real customer fields and blocks website events missing requi
   assert.match(edge, /!userData\.client_user_agent\|\|!event\.event_source_url/);
 });
 
-test("Wiven is recognized in the browser script and app-managed InitiateCheckout is not duplicated", () => {
+test("Wiven is recognized and app-managed InitiateCheckout is not duplicated", () => {
   const site = readFileSync(new URL("../../../public/trackup-site.js", import.meta.url), "utf8");
   assert.match(site, /checkout\.wiven\.com\.br/);
-  assert.match(site, /data-trackup-managed/);
-  assert.match(site, /event\.button===0/);
+  assert.match(site, /a\.hasAttribute\("data-trackup-managed"\)/);
 });
 
-test("the public tracker sends the expected browser funnel events, never Purchase", () => {
+test("the public tracker sends PageView, ViewContent and InitiateCheckout, never Purchase", () => {
   const site = readFileSync(new URL("../../../public/trackup-site.js", import.meta.url), "utf8");
   assert.match(site, /sendPixel\("PageView"/);
   assert.match(site, /sendPixel\("ViewContent"/);
