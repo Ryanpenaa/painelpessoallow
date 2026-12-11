@@ -147,7 +147,7 @@
     var a=e.target&&e.target.closest&&e.target.closest("a[href]");
     if(!a)return;
     var tagged=tagCheckout(a);
-    if(tagged&&!e.defaultPrevented&&e.button===0){
+    if(tagged&&!a.hasAttribute("data-trackup-managed")&&!e.defaultPrevented&&e.button===0){
       recordPlanChoice({url:tagged,value:a.dataset.trackupValue,currency:a.dataset.trackupCurrency});
     }
   },true);
