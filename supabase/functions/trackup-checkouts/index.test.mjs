@@ -37,11 +37,15 @@ test("Vega webhook tracking fields accept the app's trk_ ID", () => {
   assert.equal(result.utm_campaign, "spring");
 });
 
-test("CAPI enriches real customer fields and blocks website events missing required metadata", () => {
+test("CAPI enriches real customer fields and always resolves an event_source_url", () => {
   assert.match(edge, /\[\["first_name","fn"\]/);
   assert.match(edge, /"last_name","ln"/);
   assert.match(edge, /event_name:"Purchase"/);
-  assert.match(edge, /!userData\.client_user_agent\|\|!event\.event_source_url/);
+  // Landing page first, then checkout URL, then the product's most recent
+  // landing page, so an unmatched sale still carries a source URL.
+  assert.match(edge, /safeEventUrl\(source\?\.landing_url\)\|\|safeEventUrl\(ctx\.checkout_url\)\|\|safeEventUrl\(fallbackLandingUrl\)/);
+  // Missing metadata is recorded in coverage, never blocks the Purchase.
+  assert.doesNotMatch(edge, /envio bloqueado/);
 });
 
 test("Wiven is recognized and app-managed InitiateCheckout is not duplicated", () => {

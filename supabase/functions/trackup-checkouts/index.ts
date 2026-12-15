@@ -180,15 +180,25 @@ async function sendCapiSale(sale:any,ctx:any){
  }
  const event:any={event_name:"Purchase",event_time:Math.floor(Date.now()/1000),event_id:eventId,action_source:"website",user_data:userData,
  custom_data:{value:Number(sale.amount),currency:sale.currency,content_type:"product",content_ids:[sale.product_id],order_id:sale.transaction_id}};
- event.event_source_url=safeEventUrl(ctx.checkout_url)||safeEventUrl(source?.landing_url)||undefined;
+ // event_source_url: prefer the matched visit's landing page (the domain
+ // Meta already trusts for this dataset), then the checkout URL. When the
+ // sale has neither (unmatched visit, provider sent no checkout URL), fall
+ // back to the product's most recent landing page instead of sending the
+ // Purchase with no source URL at all.
+ let fallbackLandingUrl=null;
+ if(!safeEventUrl(source?.landing_url)&&!safeEventUrl(ctx.checkout_url)){
+  const {data:latestVisit}=await db.from("trackup_page_visits").select("landing_url").eq("product_id",sale.product_id).not("landing_url","is",null).order("created_at",{ascending:false}).limit(1).maybeSingle();
+  fallbackLandingUrl=latestVisit?.landing_url||null;
+ }
+ event.event_source_url=safeEventUrl(source?.landing_url)||safeEventUrl(ctx.checkout_url)||safeEventUrl(fallbackLandingUrl)||undefined;
  const coverage={fbp:!!userData.fbp,fbc:!!userData.fbc,em:!!userData.em,ph:!!userData.ph,fn:!!userData.fn,ln:!!userData.ln,external_id:!!userData.external_id,
   client_ip_address:!!userData.client_ip_address,client_user_agent:!!userData.client_user_agent,country:!!userData.country,ct:!!userData.ct,st:!!userData.st,zp:!!userData.zp,
   event_source_url:!!event.event_source_url,visit_match:!!source};
  await db.from("trackup_meta_deliveries").update({match_coverage:coverage}).eq("sale_id",sale.id);
- if(!userData.client_user_agent||!event.event_source_url){
-  await db.from("trackup_meta_deliveries").update({status:"failed",last_response:"CAPI website event sem client_user_agent ou event_source_url; envio bloqueado."}).eq("sale_id",sale.id);
-  return {sent:false,reason:"Dados obrigatórios de evento web ausentes"};
- }
+ // Missing client_user_agent/event_source_url is recorded in coverage
+ // above, but never blocks the Purchase: a sale signal with hashed
+ // customer identifiers still attributes, while a blocked one is lost
+ // to optimization entirely.
  // Campaign IDs are stored for TrackUp reporting; Meta attributes the Purchase using user_data.
  const payload:any={data:[event]};
  if(pixel.test_event_code)payload.test_event_code=pixel.test_event_code;
