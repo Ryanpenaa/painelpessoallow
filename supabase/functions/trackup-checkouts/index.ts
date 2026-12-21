@@ -109,6 +109,132 @@ async function verifyProvider(platform:string,body:string,record:any,headers:Hea
  // The 256-bit per-product URL secret is mandatory, and never a public API key.
  return true;
 }
+const workerHash="ed50668b040d670ebf0551495bded59f74de57564007cf06d35cf44726220bba"; // SHA-256 of the dedicated Vault credential; NOT the credential.
+const RETRY_WINDOW_MS=24*60*60*1000, MAX_EVENT_AGE_MS=7*24*60*60*1000-60000, MAX_ATTEMPTS=6, LEASE_MS=120000;
+const BACKOFF_MS=[60000, 5*60000, 15*60000, 60*60000, 4*60*60000, 4*60*60000];
+const timeMs=(v:unknown):number=>{
+ if(!v)return NaN;
+ if(typeof v==="number"||/^\d{10,13}$/.test(text(v))){const n=Number(v);return n<1e12?n*1000:n;}
+ return Date.parse(text(v));
+};
+function purchaseTime(platform:string,raw:any){
+ const root=obj(raw),x=Object.keys(obj(root.data)).length?obj(root.data):root;
+ const tx=obj(root.transaction),purchase=obj(x.purchase);
+ const values=platform==="wiven"?[tx.paidAt,tx.paid_at,tx.approvedAt,root.paidAt]:
+ platform==="hotmart"?[purchase.approved_date,purchase.approved_at,x.approved_at]:
+ [x.approved_at,x.paid_at,x.approvedAt,x.paidAt,root.approved_at,root.paid_at];
+ for(const v of values){const ms=timeMs(v);if(Number.isFinite(ms)&&ms>0)return {seconds:Math.floor(Math.min(ms,Date.now())/1000),source:"provider_approval"};}
+ return {seconds:Math.floor(Date.now()/1000),source:"webhook_receipt"};
+}
+// Pending/failed deliveries store a versioned encrypted outbox in last_response,
+// already a private service-role-only table. Successful responses clear ciphertext.
+// No raw identifiers, payment data, or secrets are stored in diagnostics.
+function queueEnvelope(value:unknown){
+ try{const parsed=JSON.parse(text(value));return parsed?.queue_version===1&&typeof parsed.ciphertext==="string"?parsed:null;}catch{return null;}
+}
+function isRetryDue(row:any,now=Date.now()){
+ const env=queueEnvelope(row.last_response);
+ if(!env||env.retryable!==true||row.status==="sent"||Number(row.attempts)>=MAX_ATTEMPTS)return false;
+ if(now-Date.parse(row.created_at)>=RETRY_WINDOW_MS||now-env.event_time*1000>=MAX_EVENT_AGE_MS)return false;
+ if(row.last_attempt_at&&row.status==="pending"&&now-Date.parse(row.last_attempt_at)<LEASE_MS)return false;
+ return Number(env.next_attempt_at)<=now;
+}
+function retryTransient(httpStatus:number,result:any){
+ return httpStatus===429||httpStatus>=500||result?.error?.is_transient===true||[1,2,4,17,32,613].includes(Number(result?.error?.code));
+}
+const safeMetaResponse=(value:any)=>({events_received:Number(value?.events_received||0),fbtrace_id:text(value?.fbtrace_id||value?.error?.fbtrace_id).slice(0,120)||null,error_code:Number(value?.error?.code||0)||null,error_subcode:Number(value?.error?.error_subcode||0)||null});
+async function deliverQueued(row:any){
+ const env=queueEnvelope(row.last_response);
+ if(!isRetryDue(row)||!env)return {sent:false,reason:"Envio não elegível"};
+ const nextAttempt=Number(row.attempts)+1,now=new Date().toISOString();
+ // Compare-and-swap claim: duplicate webhook/worker requests cannot both claim.
+ const {data:claim,error:claimError}=await db.from("trackup_meta_deliveries").update({attempts:nextAttempt,status:"pending",last_attempt_at:now})
+  .eq("sale_id",row.sale_id).eq("status",row.status).eq("attempts",row.attempts).select("sale_id").maybeSingle();
+ if(claimError||!claim)return {sent:false,reason:"Envio já em andamento"};
+ const finish=async(status:string,information:any)=>{
+  const {error}=await db.from("trackup_meta_deliveries").update({status,last_response:JSON.stringify(information)}).eq("sale_id",row.sale_id).eq("attempts",nextAttempt);
+  if(error)throw new Error("Falha ao salvar resultado CAPI");
+ };
+ const fail=async(detail:string,retryable:boolean,meta:any={})=>{
+  const eligible=retryable&&nextAttempt<MAX_ATTEMPTS&&Date.now()-env.event_time*1000<MAX_EVENT_AGE_MS;
+  await finish("failed",eligible?{...env,retryable:true,next_attempt_at:Date.now()+BACKOFF_MS[Math.min(nextAttempt-1,BACKOFF_MS.length-1)],last_error:detail,meta}:{queue_version:1,retryable:false,event_time:env.event_time,time_source:env.time_source,last_error:detail,meta});
+  return {sent:false,reason:detail};
+ };
+ let packet:any;
+ try{packet=JSON.parse(await decrypt(env.ciphertext));}catch{return await fail("Fila criptografada inválida; revisar manualmente",false);}
+ const {data:sale,error:saleErr}=await db.from("trackup_sales").select("status,product_id,platform").eq("id",row.sale_id).maybeSingle();
+ const {data:pixel,error:pixelErr}=await db.from("trackup_product_pixels").select("pixel_id,access_token_encrypted,enabled,test_event_code").eq("product_id",row.product_id).maybeSingle();
+ if(saleErr||pixelErr)return await fail("Falha temporária ao consultar venda/pixel",true);
+ if(!sale||sale.status!=="approved"||sale.product_id!==row.product_id)return await fail("Venda não está aprovada",false);
+ if(!pixel?.enabled||!pixel.access_token_encrypted)return await fail("Pixel desativado ou sem token; aguardar revisão",true);
+ if(pixel.pixel_id!==row.pixel_id||text(pixel.test_event_code)!==text(packet.test_event_code))return await fail("Pixel ou modo de teste mudou; revisar manualmente",false);
+ if(sale.platform==="wiven"&&sale.product_id!=="de2cc60f-8ac4-44a3-bca8-b629f613aa12")return await fail("CAPI Wiven não autorizada para este produto",false);
+ const ev=packet?.data?.[0];
+ if(!ev||ev.event_name!=="Purchase"||ev.event_id!==row.event_id||ev.event_time!==env.event_time)return await fail("Evento inconsistente",false);
+ try{
+  const token=await decrypt(pixel.access_token_encrypted);
+  const response=await fetch("https://graph.facebook.com/v24.0/"+pixel.pixel_id+"/events",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...packet,access_token:token}),signal:AbortSignal.timeout(12000)});
+  const result=await response.json().catch(()=>({}));
+  const meta=safeMetaResponse(result);
+  if(response.ok&&meta.events_received>0){
+   await finish("sent",{...meta,event_time:env.event_time,time_source:env.time_source,delivery_attempts:nextAttempt});
+   return {sent:true,reason:"CAPI Meta recebido"};
+  }
+  return await fail("Meta não confirmou o evento",retryTransient(response.status,result),meta);
+ }catch(e){
+  // A timeout can mean Meta received the event but the HTTP response was lost.
+  // Retry the exact same event_id/time/pixel only within the short dedup window.
+  return await fail("Falha temporária de rede Meta",true);
+ }
+}
+async function retryPending(){
+ const {data,error}=await db.from("trackup_meta_deliveries").select("sale_id,product_id,pixel_id,event_id,status,attempts,last_response,last_attempt_at,created_at").in("status",["pending","failed"]).lt("attempts",MAX_ATTEMPTS).gte("created_at",new Date(Date.now()-RETRY_WINDOW_MS).toISOString()).order("created_at",{ascending:true}).limit(100);
+ if(error)throw new Error("Falha ao consultar fila");
+ const due=(data||[]).filter(r=>isRetryDue(r)).slice(0,5);
+ const results=await Promise.allSettled(due.map(deliverQueued));
+ return {eligible:due.length,sent:results.filter(r=>r.status==="fulfilled"&&r.value.sent).length,not_sent:results.filter(r=>r.status==="rejected"||!r.value.sent).length};
+}
+function localDay(ms:number){
+ const parts=new Intl.DateTimeFormat("en-CA",{timeZone:"America/Sao_Paulo",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date(ms));
+ const p=(type:string)=>parts.find(v=>v.type===type)?.value;
+ return p("year")+"-"+p("month")+"-"+p("day");
+}
+async function healthData(){
+ const {data:products,error:pe}=await db.from("trackup_products").select("id,name").eq("owner_meta_id",OWNER);
+ if(pe)throw new Error("Falha ao consultar produtos");
+ const ids=(products||[]).map(p=>p.id);if(!ids.length)return {groups:[],vega_daily:[],as_of:new Date().toISOString(),limited:false};
+ const cutoff=new Date(Date.now()-8*86400000).toISOString();
+ const {data:sales,error:se}=await db.from("trackup_sales").select("id,product_id,platform,provider_product_id,last_event_at,created_at").in("product_id",ids).eq("status","approved").gte("last_event_at",cutoff).order("last_event_at",{ascending:false}).limit(1000);
+ if(se)throw new Error("Falha ao consultar vendas");
+ const saleIds=(sales||[]).map(s=>s.id);
+ const dm=new Map<string,any>();
+ for(let i=0;i<saleIds.length;i+=100){
+  const {data:delivery,error:de}=await db.from("trackup_meta_deliveries").select("sale_id,status,attempts,last_response,created_at,last_attempt_at").in("sale_id",saleIds.slice(i,i+100));
+  if(de)throw new Error("Falha ao consultar entregas");
+  for(const d of delivery||[])dm.set(d.sale_id,d);
+ }
+ const pm=new Map((products||[]).map(p=>[p.id,p.name]));
+ const groups=new Map<string,any>(),vegaDaily=new Map<string,any>();
+ const today=localDay(Date.now()),start=localDay(Date.now()-6*86400000);
+ for(const s of sales||[]){
+  const d=dm.get(s.id);let meta:any={};
+  try{meta=JSON.parse(d?.last_response||"{}");}catch{}
+  const date=localDay(Number.isFinite(meta.event_time)?meta.event_time*1000:Date.parse(s.last_event_at||s.created_at));
+  if(date<start||date>today)continue;
+  const key=s.product_id+"|"+s.platform;
+  if(!groups.has(key))groups.set(key,{product_id:s.product_id,product_name:pm.get(s.product_id),platform:s.platform,approved:0,sent:0,failed:0,pending:0,missing:0,retryable:0,needs_review:0,legacy_date:0});
+  const g=groups.get(key);g.approved++;if(!Number.isFinite(meta.event_time))g.legacy_date++;
+  if(d?.status==="sent")g.sent++;else if(!d)g.missing++;else if(d.status==="failed")g.failed++;else g.pending++;
+  if(d?.status!=="sent"&&d){const e=queueEnvelope(d.last_response);if(e?.retryable&&Number(d.attempts)<MAX_ATTEMPTS&&Date.now()-Date.parse(d.created_at)<RETRY_WINDOW_MS&&Date.now()-e.event_time*1000<MAX_EVENT_AGE_MS)g.retryable++;else g.needs_review++;}
+  if(pm.get(s.product_id)==="MEC - BR"&&s.platform==="vega"&&["3MKJ1N","3N1GNC"].includes(s.provider_product_id)){
+   const k=date+"|"+s.provider_product_id;
+   if(!vegaDaily.has(k))vegaDaily.set(k,{date,external_product_id:s.provider_product_id,received:0,sent:0,approximate_date:0});
+   const v=vegaDaily.get(k);v.received++;if(d?.status==="sent")v.sent++;if(!Number.isFinite(meta.event_time))v.approximate_date++;
+  }
+ }
+ return {groups:[...groups.values()],vega_daily:[...vegaDaily.values()],as_of:new Date().toISOString(),from:start,to:today,limited:(sales||[]).length===1000};
+}
+
 function originTracking(platform:string,raw:any){
  const root=obj(raw),d=obj(root.data);
  const x=Object.keys(d).length?d:root;
@@ -139,6 +265,7 @@ function originTracking(platform:string,raw:any){
  const field=(name:string)=>text(checkout[name]||x[name]||tracking[name]||utms[name]||query.get(name)||"").slice(0,200);
  return {visit_code:visitCode,utm_campaign:field("utm_campaign"),campaign_id:field("campaign_id"),adset_id:field("adset_id"),ad_id:field("ad_id")};
 }
+
 async function sendCapiSale(sale:any,ctx:any){
  const {data:pixel}=await db.from("trackup_product_pixels").select("pixel_id,access_token_encrypted,enabled,test_event_code").eq("product_id",sale.product_id).maybeSingle();
  if(!pixel?.enabled||!pixel.access_token_encrypted)return {sent:false,reason:"Pixel/CAPI não configurado"};
@@ -147,8 +274,6 @@ async function sendCapiSale(sale:any,ctx:any){
  if(existing?.status==="sent")return {sent:true,reason:"já enviado"};
  if(existing?.status==="pending")return {sent:false,reason:"envio em andamento"};
  if(existing?.status==="failed")return {sent:false,reason:"falhou anteriormente, requer reenvio"};
- const {error:insertError}=await db.from("trackup_meta_deliveries").insert({sale_id:sale.id,product_id:sale.product_id,pixel_id:pixel.pixel_id,event_id:eventId,status:"pending"});
- if(insertError)return {sent:false,reason:"evento já registrado"};
  let source:any=null;
  if(ctx.visit_code){
   const result=await db.from("trackup_page_visits").select("fbp,fbc,landing_url,user_agent,ip_encrypted,created_at,campaign_id,adset_id,ad_id,utm_campaign").eq("product_id",sale.product_id).eq("visit_code",ctx.visit_code).maybeSingle();
@@ -175,10 +300,11 @@ async function sendCapiSale(sale:any,ctx:any){
   if(ctx[sourceKey]&&normalizePII(ctx[sourceKey]))userData[metaKey]=[await hashPII(ctx[sourceKey])];
  }
  if(!Object.keys(userData).length){
-  await db.from("trackup_meta_deliveries").update({status:"failed",match_coverage:{fbp:false,fbc:false,em:false,ph:false,fn:false,ln:false,external_id:false,client_ip_address:false,client_user_agent:false,country:false,ct:false,st:false,zp:false,event_source_url:false,visit_match:!!source},last_response:"Sem identificadores de correspondência para envio"}).eq("sale_id",sale.id);
+  await db.from("trackup_meta_deliveries").insert({sale_id:sale.id,product_id:sale.product_id,pixel_id:pixel.pixel_id,event_id:eventId,status:"failed",match_coverage:{fbp:false,fbc:false,em:false,ph:false,fn:false,ln:false,external_id:false,client_ip_address:false,client_user_agent:false,country:false,ct:false,st:false,zp:false,event_source_url:false,visit_match:!!source},last_response:"Sem identificadores de correspondência para envio"});
   return {sent:false,reason:"Sem identificadores"};
  }
- const event:any={event_name:"Purchase",event_time:Math.floor(Date.now()/1000),event_id:eventId,action_source:"website",user_data:userData,
+ const timestamp=ctx.purchase_time||{seconds:Math.floor(Date.now()/1000),source:"webhook_receipt"};
+ const event:any={event_name:"Purchase",event_time:timestamp.seconds,event_id:eventId,action_source:"website",user_data:userData,
  custom_data:{value:Number(sale.amount),currency:sale.currency,content_type:"product",content_ids:[sale.product_id],order_id:sale.transaction_id}};
  // event_source_url: prefer the matched visit's landing page (the domain
  // Meta already trusts for this dataset), then the checkout URL. When the
@@ -194,7 +320,7 @@ async function sendCapiSale(sale:any,ctx:any){
  const coverage={fbp:!!userData.fbp,fbc:!!userData.fbc,em:!!userData.em,ph:!!userData.ph,fn:!!userData.fn,ln:!!userData.ln,external_id:!!userData.external_id,
   client_ip_address:!!userData.client_ip_address,client_user_agent:!!userData.client_user_agent,country:!!userData.country,ct:!!userData.ct,st:!!userData.st,zp:!!userData.zp,
   event_source_url:!!event.event_source_url,visit_match:!!source};
- await db.from("trackup_meta_deliveries").update({match_coverage:coverage}).eq("sale_id",sale.id);
+
  // Missing client_user_agent/event_source_url is recorded in coverage
  // above, but never blocks the Purchase: a sale signal with hashed
  // customer identifiers still attributes, while a blocked one is lost
@@ -202,18 +328,17 @@ async function sendCapiSale(sale:any,ctx:any){
  // Campaign IDs are stored for TrackUp reporting; Meta attributes the Purchase using user_data.
  const payload:any={data:[event]};
  if(pixel.test_event_code)payload.test_event_code=pixel.test_event_code;
- try{
-  const token=await decrypt(pixel.access_token_encrypted);
-  const response=await fetch("https://graph.facebook.com/v24.0/"+pixel.pixel_id+"/events",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...payload,access_token:token})});
-  const result=await response.json();
-  const ok=response.ok&&Number(result.events_received||0)>0;
-  await db.from("trackup_meta_deliveries").update({status:ok?"sent":"failed",attempts:1,last_attempt_at:new Date().toISOString(),last_response:JSON.stringify(result).slice(0,1200)}).eq("sale_id",sale.id);
-  return {sent:ok,reason:ok?"CAPI Meta recebido":"Meta recusou o evento"};
- }catch(e){
-  await db.from("trackup_meta_deliveries").update({status:"failed",attempts:1,last_attempt_at:new Date().toISOString(),last_response:String(e).slice(0,300)}).eq("sale_id",sale.id);
-  return {sent:false,reason:"Erro de rede Meta"};
+ // Do not replay a historical purchase using today's time.
+ if(Date.now()-event.event_time*1000>=MAX_EVENT_AGE_MS){
+  await db.from("trackup_meta_deliveries").insert({sale_id:sale.id,product_id:sale.product_id,pixel_id:pixel.pixel_id,event_id:eventId,status:"failed",match_coverage:coverage,last_response:JSON.stringify({event_time:event.event_time,time_source:timestamp.source,last_error:"Aprovação histórica; revisão manual necessária"})});
+  return {sent:false,reason:"Aprovação histórica; revisão manual necessária"};
  }
+ const envelope={queue_version:1,ciphertext:await encrypt(JSON.stringify(payload)),retryable:true,event_time:event.event_time,time_source:timestamp.source,next_attempt_at:Date.now()};
+ const {data:queued,error:insertError}=await db.from("trackup_meta_deliveries").insert({sale_id:sale.id,product_id:sale.product_id,pixel_id:pixel.pixel_id,event_id:eventId,status:"pending",match_coverage:coverage,last_response:JSON.stringify(envelope)}).select("sale_id,product_id,pixel_id,event_id,status,attempts,last_response,last_attempt_at,created_at").maybeSingle();
+ if(insertError||!queued) return {sent:false,reason:"Evento já registrado ou falha ao enfileirar"};
+ return await deliverQueued(queued);
 }
+
 async function getOwner(headers:Headers){
  const raw=headers.get("authorization")?.match(/^Bearer ([0-9a-f]{64})$/i)?.[1];
  if(!raw)return false;
@@ -227,6 +352,20 @@ Deno.serve(async req=>{
   if(!["GET","POST"].includes(req.method))return json({error:"Use GET ou POST."},405);
   const url=new URL(req.url);
   const webhookKey=url.searchParams.get("key");
+  if(req.method==="POST"&&url.searchParams.get("worker")==="1"){
+   const credential=req.headers.get("x-trackup-worker")||"";
+   if(!/^[a-f0-9]{64}$/.test(credential)||!constantTime(await sha(credential),workerHash))return json({error:"Worker não autorizado"},403);
+   const {approved_counts=[]}=await req.json().catch(()=>({}));
+   const retry=await retryPending();const health=await healthData();
+   const gaps=Array.isArray(approved_counts)?approved_counts.slice(0,14).flatMap((x:any)=>{
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(text(x.date))||!["3MKJ1N","3N1GNC"].includes(x.external_product_id)||!Number.isInteger(x.approved)||x.approved<0)return [];
+    const entry=health.vega_daily.find(v=>v.date===x.date&&v.external_product_id===x.external_product_id);
+    const delta=x.approved-(entry?.received||0);
+    return delta>0?[{date:x.date,external_product_id:x.external_product_id,appmax:x.approved,webhook:entry?.received||0,difference:delta}]:[];
+   }):[];
+   if(gaps.length)console.warn("trackup_delivery_gap",JSON.stringify(gaps));
+   return json({ok:true,retry,differences:gaps,as_of:health.as_of});
+  }
   if(req.method==="GET"&&!webhookKey)return json({error:"Webhook não especificado."},400);
   if(webhookKey){
    if(!/^[a-f0-9]{64}$/.test(webhookKey))return json({error:"Chave inválida"},403);
@@ -269,7 +408,14 @@ Deno.serve(async req=>{
    if(connection.external_product_id && !v.product_id)return json({error:"Webhook sem identificador de produto"},422);
    const fingerprint=await sha(body);
    const {data:old}=await db.from("trackup_webhook_events").select("id").eq("connection_id",connection.id).eq("event_fingerprint",fingerprint).maybeSingle();
-   if(old)return json({ok:true,duplicate:true});
+   if(old){
+     if(v.status!=="approved")return json({ok:true,duplicate:true});
+     const {data:prior}=await db.from("trackup_sales").select("id,status").eq("connection_id",connection.id).eq("transaction_id",v.id).maybeSingle();
+     if(!prior||prior.status!=="approved")return json({ok:true,duplicate:true});
+     const {data:delivery,error:deliveryError}=await db.from("trackup_meta_deliveries").select("sale_id").eq("sale_id",prior.id).maybeSingle();
+     if(deliveryError)return json({error:"Falha ao consultar entrega"},503);
+     if(delivery)return json({ok:true,duplicate:true});
+    }
    const attr=originTracking(connection.platform,data);
    if(connection.platform==="wiven"){
     const {data:previous,error:previousError}=await db.from("trackup_sales").select("status,tracking_visit_code,utm_campaign,campaign_id,adset_id,ad_id").eq("connection_id",connection.id).eq("transaction_id",v.id).maybeSingle();
@@ -303,13 +449,13 @@ Deno.serve(async req=>{
    const phoneDigits=text(wivenBuyer.phone).replace(/\D/g,"");
    const wivenPhone=text(obj(wivenBuyer.address).country||wivenProps.country)==="BR"&&[10,11].includes(phoneDigits.length)?"55"+phoneDigits:phoneDigits;
    const wivenCountry=text(wivenAddress.country||wivenProps.country);
-   const wivenCtx={...attr,email:wivenBuyer.email||null,phone:wivenPhone||null,user_agent:wivenProps.user_agent||null,user_ip:wivenProps.ip||null,fbp:validBrowserId(wivenProps.fbp),fbc:validBrowserId(wivenProps.fbc),checkout_url:wivenCheckoutUrl,
+   const wivenCtx={...attr,purchase_time:purchaseTime(connection.platform,data),email:wivenBuyer.email||null,phone:wivenPhone||null,user_agent:wivenProps.user_agent||null,user_ip:wivenProps.ip||null,fbp:validBrowserId(wivenProps.fbp),fbc:validBrowserId(wivenProps.fbc),checkout_url:wivenCheckoutUrl,
     first_name:nameParts[0]||null,last_name:nameParts.length>1?nameParts.slice(1).join(" "):null,external_id:wivenBuyer.id||null,
     city:wivenAddress.city||null,state:wivenAddress.state||null,zip:wivenAddress.zipCode||wivenAddress.zip_code||null,country:/^[a-z]{2}$/i.test(wivenCountry)?wivenCountry:null};
    const buyerName=text(buyer.name||buyer.full_name).trim().split(/\s+/).filter(Boolean);
    const address=obj(buyer.address);
    const country=text(address.country||buyer.country);
-   const capi=v.status!=="approved"||!sale?null:connection.platform==="wiven"?(wivenCapiAllowed?await sendCapiSale(sale,wivenCtx):{sent:false,reason:"CAPI Wiven pendente de revisão de privacidade"}):await sendCapiSale(sale,{...attr,email:buyer.email||buyer.email_address||null,phone:buyer.checkout_phone||buyer.phone||null,
+   const capi=v.status!=="approved"||!sale?null:connection.platform==="wiven"?(wivenCapiAllowed?await sendCapiSale(sale,wivenCtx):{sent:false,reason:"CAPI Wiven pendente de revisão de privacidade"}):await sendCapiSale(sale,{...attr,purchase_time:purchaseTime(connection.platform,data),email:buyer.email||buyer.email_address||null,phone:buyer.checkout_phone||buyer.phone||null,
     first_name:buyer.first_name||buyer.firstname||buyerName[0]||null,last_name:buyer.last_name||buyer.lastname||(buyerName.length>1?buyerName.slice(1).join(" "):null),external_id:buyer.id||buyer.customer_id||null,
     city:address.city||buyer.city||null,state:address.state||buyer.state||null,zip:address.zip||address.zip_code||buyer.zip||null,country:/^[a-z]{2}$/i.test(country)?country:null,
     user_agent:sourceEvent.user_agent||null,user_ip:sourceEvent.user_ip||null,checkout_url:sourceEvent.order_url||sourceEvent.checkout_url||null});
@@ -318,6 +464,8 @@ Deno.serve(async req=>{
   if(req.headers.get("origin")!==origin)return json({error:"Origem não autorizada"},403);
   if(!await getOwner(req.headers))return json({error:"Faça login com seu Facebook autorizado"},401);
   const action=obj(await req.json().catch(()=>({})));
+  if(action.action==="health_authorize")return json({authorized:true});
+  if(action.action==="delivery_health")return json(await healthData());
   if(action.action==="get_preferences"){
     const {data,error}=await db.from("trackup_owner_preferences")
       .select("hidden_accounts,selected_entities,dashboard_layout,updated_at")

@@ -8,6 +8,83 @@ type TrackedSale={id:string;product_name:string;platform:string;status:string;tr
 type CoverageGroup={product_id:string;platform:string;total:number;measured:number;legacy:number;sent:number;failed:number;pending:number;params:Record<string,{present:number;percent:number|null}>};
 const coverageFields=[["fbp","FBP"],["fbc","FBC"],["em","E-mail"],["ph","Telefone"],["fn","Nome"],["ln","Sobrenome"],["external_id","External ID"],["client_ip_address","IP do cliente"],["client_user_agent","User Agent"],["country","País"],["ct","Cidade"],["st","Estado"],["zp","CEP"],["event_source_url","URL do evento"],["visit_match","Visita vinculada"]];
 const platforms=[{id:"cakto",name:"Cakto"},{id:"hotmart",name:"Hotmart"},{id:"vega",name:"Vega Checkout"},{id:"wiven",name:"Wiven"},{id:"other",name:"Outra plataforma"}];
+
+type HealthGroup={product_id:string;product_name:string;platform:string;approved:number;sent:number;failed:number;pending:number;missing:number;retryable:number;needs_review:number;legacy_date:number};
+type VegaDaily={date:string;external_product_id:string;received:number;sent:number;approximate_date:number};
+type DeliveryHealth={groups:HealthGroup[];vega_daily:VegaDaily[];as_of:string;from:string;to:string;limited:boolean};
+type FinanceHealth={counts:{date:string;external_product_id:string;approved:number}[];as_of:string;from:string;to:string;last_financial_webhook:string|null;limited:boolean};
+const financeEndpoint="https://xahydzcmpikbioeyvwst.supabase.co/functions/v1/trackup-reconciliation";
+const plans=[{id:"3MKJ1N",name:"Profissional (R$ 27,90)"},{id:"3N1GNC",name:"Básico (R$ 10,00)"}];
+function DeliveryHealthPanel({session,productId}:{session:string|null;productId:string}){
+ const [health,setHealth]=useState<DeliveryHealth|null>(null);
+ const [finance,setFinance]=useState<FinanceHealth|null>(null);
+ const [loading,setLoading]=useState(false);
+ const [healthError,setHealthError]=useState(false);
+ const [financeError,setFinanceError]=useState(false);
+ const [updatedAt,setUpdatedAt]=useState("");
+ const [refreshKey,setRefreshKey]=useState(0);
+ useEffect(()=>{
+  setHealth(null);setFinance(null);setHealthError(false);setFinanceError(false);setUpdatedAt("");
+  if(!session)return;
+  let active=true,requesting=false;
+  const controller=new AbortController();
+  const post=async(url:string,body:Record<string,unknown>)=>{
+   const res=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+session},body:JSON.stringify(body),signal:controller.signal});
+   if(!res.ok)throw Error("Consulta indisponível");return res.json();
+  };
+  const load=async()=>{
+   if(requesting)return;requesting=true;setLoading(true);
+   const [a,b]=await Promise.allSettled([post(endpoint,{action:"delivery_health"}),post(financeEndpoint,{})]);
+   requesting=false;if(!active)return;
+   if(a.status==="fulfilled"){setHealth(a.value);setHealthError(false);}else setHealthError(true);
+   if(b.status==="fulfilled"){setFinance(b.value);setFinanceError(false);}else setFinanceError(true);
+   setUpdatedAt(new Date().toISOString());setLoading(false);
+  };
+  void load();const timer=window.setInterval(()=>void load(),60000);
+  return ()=>{active=false;controller.abort();window.clearInterval(timer);};
+ },[session,refreshKey]);
+ if(!session)return null;
+ const groups=health?.groups.filter(g=>!productId||g.product_id===productId)||[];
+ const sums=groups.reduce((a,g)=>({approved:a.approved+g.approved,sent:a.sent+g.sent,failed:a.failed+g.failed,pending:a.pending+g.pending,missing:a.missing+g.missing,retryable:a.retryable+g.retryable,needs_review:a.needs_review+g.needs_review}),{approved:0,sent:0,failed:0,pending:0,missing:0,retryable:0,needs_review:0});
+ const comparable=!!health&&!!finance&&!healthError&&!financeError&&!health.limited&&!finance.limited&&health.to===finance.to;
+ const today=health?.to;
+ const gaps=comparable?plans.flatMap(plan=>{
+  const days=[...new Set([...(finance?.counts||[]).filter(x=>x.external_product_id===plan.id).map(x=>x.date),...(health?.vega_daily||[]).filter(x=>x.external_product_id===plan.id).map(x=>x.date)])].sort().reverse();
+  return days.map(date=>{
+   const approved=finance?.counts.find(x=>x.date===date&&x.external_product_id===plan.id)?.approved||0;
+   const v=health?.vega_daily.find(x=>x.date===date&&x.external_product_id===plan.id);
+   return {date,plan:plan.name,approved,received:v?.received||0,sent:v?.sent||0,delta:approved-(v?.received||0),approximate:v?.approximate_date||0};
+  });
+ }):[];
+ const todayRows=comparable?plans.map(plan=>gaps.find(g=>g.date===today&&g.plan===plan.name)||{date:today,plan:plan.name,approved:0,received:0,sent:0,delta:0,approximate:0}):[];
+ const activeGap=todayRows.some(g=>g.delta>0);
+ const historicGap=gaps.filter(g=>g.date!==today&&g.delta>0).reduce((a,g)=>a+g.delta,0);
+ const alert=activeGap||sums.missing+sums.failed+sums.pending>0;
+ return <section className="rounded-xl border border-[#dae3f2] bg-white p-4 sm:p-5">
+  <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold text-[#102142]">Saúde do rastreamento</h3><p className="mt-1 text-xs text-slate-500">Últimos 7 dias · atualização automática a cada minuto · aceite da CAPI, não atribuição de anúncios.</p></div><button type="button" disabled={loading} onClick={()=>setRefreshKey(k=>k+1)} className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold disabled:opacity-40"><RefreshCw size={14}/>{loading?"Consultando…":"Atualizar saúde"}</button></div>
+  {healthError&&<p role="alert" className="mt-3 rounded-lg bg-amber-50 p-3 text-xs font-medium text-amber-800">Não foi possível atualizar a entrega CAPI. Os dados anteriores, se exibidos, podem estar desatualizados.</p>}
+  {health&&<><div className="mt-4 grid grid-cols-2 gap-2 lg:grid-cols-4">
+   {[
+    ["Aprovadas no webhook",String(sums.approved),"bg-slate-50 text-slate-800"],
+    ["Recebidas pela Meta",String(sums.sent),"bg-green-50 text-green-800"],
+    ["Taxa de entrega",sums.approved?Math.round(100*sums.sent/sums.approved)+"%":"—","bg-blue-50 text-blue-800"],
+    ["Sem confirmação",String(sums.failed+sums.pending+sums.missing),"bg-amber-50 text-amber-800"]
+   ].map(([label,value,style])=><div key={label} className={"rounded-lg p-3 "+style}><p className="text-xs font-medium">{label}</p><p className="mt-1 text-2xl font-bold tabular-nums">{value}</p></div>)}
+   </div>
+   <div className={"mt-3 rounded-lg border p-3 text-xs leading-5 "+(alert?"border-amber-200 bg-amber-50 text-amber-900":"border-green-200 bg-green-50 text-green-900")} role="status"><strong className="flex items-center gap-1.5">{alert?<AlertTriangle size={16}/>:<CheckCircle2 size={16}/>} {alert?"Atenção: há divergências ou entregas a revisar":"Sem falhas observadas na amostra"}</strong><p className="mt-1">{sums.retryable} na fila automática · {sums.missing} sem registro de entrega · {sums.needs_review} para revisão manual.</p></div>
+   <div className="mt-3 overflow-x-auto"><table className="w-full min-w-[480px] text-left text-xs"><thead className="border-b text-slate-500"><tr>{["Checkout","Aprovadas","Recebidas","Falhas","Pendentes","Sem envio"].map(x=><th key={x} className="p-2">{x}</th>)}</tr></thead><tbody>{groups.map(g=><tr key={g.product_id+g.platform} className="border-b"><td className="p-2 font-medium">{g.product_name} · {g.platform}</td>{[g.approved,g.sent,g.failed,g.pending,g.missing].map((n,i)=><td key={i} className="p-2 tabular-nums">{n}</td>)}</tr>)}</tbody></table></div>
+  </>}
+  <div className="mt-5 border-t pt-4"><h4 className="text-sm font-semibold text-[#102142]">Conciliação independente — MEC BR / Vega</h4><p className="mt-1 text-xs text-slate-500">Appmax (gateway) × webhook TrackUp · data contábil de São Paulo. Não soma os registros da Appmax às vendas da TrackUp.</p>
+   {(!comparable||financeError)&&<p role="alert" className="mt-3 rounded-lg bg-amber-50 p-3 text-xs text-amber-800">Fonte independente indisponível ou incompleta. Não considere o rastreamento integralmente conciliado.</p>}
+   {comparable&&<><div className="mt-3 overflow-x-auto"><table className="w-full min-w-[450px] text-left text-xs"><thead className="border-b text-slate-500"><tr>{["Oferta — hoje","Appmax","Webhook","Meta CAPI","Diferença"].map(x=><th key={x} className="p-2">{x}</th>)}</tr></thead><tbody>{todayRows.map(g=><tr key={g.plan} className="border-b"><td className="p-2 font-medium">{g.plan}</td><td className="p-2">{g.approved}</td><td className="p-2">{g.received}</td><td className="p-2">{g.sent}</td><td className={"p-2 font-semibold "+(g.delta>0?"text-red-700":"text-slate-700")}>{g.delta>0?"+"+g.delta:g.delta}</td></tr>)}</tbody></table></div>
+   {activeGap&&<p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-xs font-medium text-red-800">Venda(s) financeira(s) sem webhook correspondente em contagem. Confira as transações aprovadas no Vega e reenvie somente as notificações ausentes; pode haver atraso entre fontes.</p>}
+   {historicGap>0&&<details className="mt-3 rounded-lg border p-3"><summary className="cursor-pointer text-xs font-semibold text-amber-800">{historicGap} divergência(s) em contagem em dias anteriores</summary><div className="mt-2 space-y-1 text-xs">{gaps.filter(g=>g.date!==today&&g.delta>0).map(g=><div key={g.date+g.plan} className="flex justify-between gap-2"><span>{g.date} · {g.plan}</span><span>Appmax {g.approved} / webhook {g.received}</span></div>)}</div></details>}
+   <p className="mt-2 text-[11px] text-slate-500">Último evento financeiro: {finance?.last_financial_webhook?new Date(finance.last_financial_webhook).toLocaleString("pt-BR"):"sem registro"}. Datas antigas podem usar a recepção do webhook, e esta comparação por contagem não prova correspondência individual.</p></>}
+  </div>
+  <p className="mt-3 text-[11px] leading-5 text-slate-500">Reenvio automático apenas de eventos reais enfileirados com identificador original, até 6 tentativas e por até 24 h. Compras históricas sem payload não são reenviadas automaticamente. Atualizado: {updatedAt?new Date(updatedAt).toLocaleTimeString("pt-BR"):"—"}.</p>
+ </section>;
+}
+
 export default function CheckoutIntegrations({session}:{session:string|null}){
  const [products,setProducts]=useState<Product[]>([]);
  const [connections,setConnections]=useState<Connection[]>([]);
@@ -175,6 +252,7 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
   {!session&&<p className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">Faça login com seu Facebook pessoal em Integrações → Facebook Ads antes de cadastrar produtos.</p>}
   {error&&<p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}
   {feedback&&<p role="status" className="rounded-lg bg-green-50 p-3 text-sm text-green-700"><CheckCircle2 size={15} className="mr-2 inline"/>{feedback}</p>}
+  <DeliveryHealthPanel session={session} productId={productId}/>
   <section className="rounded-xl border border-[#dae3f2] bg-white p-4 sm:p-5">
    <div className="mb-4 flex items-center gap-2"><span className="rounded-full bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700">1</span><h3 className="font-semibold">Cadastrar produto no TrackUp</h3></div>
    <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_100px_auto]">
