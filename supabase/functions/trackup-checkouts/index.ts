@@ -74,7 +74,20 @@ function normalize(platform:string,raw:any):Normalized{
  return {id:text(x.transaction_id||x.id||""),kind:event,status:status(x.status,event),
  payment_method:payment(x.payment_method),amount:num(x.amount),currency,product_id:text(x.product_id||"")||null,created_at:created||null};
 }
+function zuptosSchema(raw:unknown,depth=0):unknown{
+ if(depth>=5)return Array.isArray(raw)?"array":raw===null?"null":typeof raw;
+ if(raw===null)return "null";
+ if(Array.isArray(raw))return raw.length?[zuptosSchema(raw[0],depth+1)]:[];
+ if(typeof raw==="object")return Object.fromEntries(Object.entries(raw as Record<string,unknown>).filter(([k])=>/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/.test(k)).slice(0,30).map(([k,v])=>[k,zuptosSchema(v,depth+1)]));
+ return typeof raw;
+}
 async function verifyProvider(platform:string,body:string,record:any,headers:Headers,parsed:any){
+ if(platform==="zuptos"){
+  if(!record.provider_secret_encrypted)return false;
+  const supplied=headers.get("x-zuptos-token")||"";
+  if(!supplied)return false;
+  return constantTime(supplied,await decrypt(record.provider_secret_encrypted));
+ }
  if(platform==="wiven"){
   if(!record.provider_secret_encrypted)return false;
   const supplied=text(obj(parsed).token);
@@ -371,11 +384,19 @@ Deno.serve(async req=>{
    if(!/^[a-f0-9]{64}$/.test(webhookKey))return json({error:"Chave inválida"},403);
    const {data:connection,error}=await db.from("trackup_webhook_connections").select("id,product_id,platform,external_product_id,provider_secret_encrypted,enabled").eq("secret_hash",await sha(webhookKey)).eq("enabled",true).maybeSingle();
    if(error||!connection)return json({error:"Integração não encontrada"},404);
-   if(req.method==="GET")return json({ok:true,ready:true,platform:connection.platform,authenticated:!!connection.provider_secret_encrypted});
+   if(req.method==="GET")return json({ok:true,ready:connection.platform!=="zuptos",platform:connection.platform,authenticated:!!connection.provider_secret_encrypted,validation_required:connection.platform==="zuptos"});
    const body=await req.text();
    if(body.length>100000)return json({error:"Payload muito grande"},413);
    let data:any;try{data=JSON.parse(body);}catch{return json({error:"JSON inválido"},400);}
    if(!await verifyProvider(connection.platform,body,connection,req.headers,data))return json({error:"Webhook não autenticado"},401);
+   // Configurable Zuptos transport, pending verification of its financial payload.
+   // Report field names/types only; no unvalidated order registration or Meta Purchase.
+   if(connection.platform==="zuptos"){
+    const schema=zuptosSchema(data);
+    console.info("ZUPTOS_SCHEMA "+JSON.stringify(schema).slice(0,9000));
+    await db.from("trackup_webhook_connections").update({last_event_at:new Date().toISOString()}).eq("id",connection.id);
+    return json({ok:false,code:"zuptos_schema_validation_required",message:"Webhook autenticado. Formato financeiro ainda não validado; nenhuma venda processada.",schema},422);
+   }
    // Wiven checkout-session notifications are not financial transactions.
    // Acknowledge authenticated session events without recording a sale or calling Meta.
    if(connection.platform==="wiven"&&/^SESSION_[A-Z_]+$/.test(text(obj(data).event))){
@@ -535,7 +556,8 @@ Deno.serve(async req=>{
     const product_id=text(action.product_id);const platform=text(action.platform).toLowerCase();
     const external_product_id=text(action.external_product_id).trim()||null;
     const provider_secret=text(action.provider_secret).trim();
-    if(!/^[a-f0-9-]{36}$/.test(product_id)||!["cakto","hotmart","vega","wiven","other"].includes(platform))return json({error:"Produto ou plataforma inválido"},400);
+    if(!/^[a-f0-9-]{36}$/.test(product_id)||!["cakto","hotmart","vega","wiven","zuptos","other"].includes(platform))return json({error:"Produto ou plataforma inválido"},400);
+    if(platform==="zuptos"&&(provider_secret.length<32||provider_secret.length>512))return json({error:"Para Zuptos, gere um token de autenticação de 32 a 512 caracteres."},400);
     if(provider_secret&&provider_secret.length<8)return json({error:"O segredo de autenticação deve ter pelo menos 8 caracteres."},400);
     if(external_product_id && external_product_id.length>180)return json({error:"ID externo longo demais"},400);
     const {data:product}=await db.from("trackup_products").select("id").eq("id",product_id).eq("owner_meta_id",OWNER).maybeSingle();
@@ -549,7 +571,8 @@ Deno.serve(async req=>{
     if(provider_secret.length<8||provider_secret.length>512)return json({error:"Informe um token válido, com 8 a 512 caracteres."},400);
     const {data:connection}=await db.from("trackup_webhook_connections").select("id,platform").eq("id",id).eq("owner_meta_id",OWNER).maybeSingle();
     if(!connection)return json({error:"Integração não encontrada"},404);
-    if(!["hotmart","cakto","wiven"].includes(connection.platform))return json({error:"Essa plataforma não exige token de validação."},400);
+    if(connection.platform==="zuptos"&&provider_secret.length<32)return json({error:"O token Zuptos deve ter pelo menos 32 caracteres."},400);
+    if(!["hotmart","cakto","wiven","zuptos"].includes(connection.platform))return json({error:"Essa plataforma não exige token de validação."},400);
     const {error}=await db.from("trackup_webhook_connections").update({provider_secret_encrypted:await encrypt(provider_secret)}).eq("id",id).eq("owner_meta_id",OWNER);
     return error?json({error:"Não foi possível salvar o segredo."},500):json({ok:true,has_provider_secret:true});
   }

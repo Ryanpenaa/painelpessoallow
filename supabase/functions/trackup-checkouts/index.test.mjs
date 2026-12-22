@@ -114,3 +114,31 @@ test("Retry uses identical event ID and original timestamp and clears ciphertext
  assert.equal((await h.deliverQueued(row)).sent,true);
  assert.equal(calls,1);assert.equal(saved.status,"sent");assert.equal(JSON.parse(saved.last_response).events_received,1);assert.equal(JSON.parse(saved.last_response).ciphertext,undefined);
 });
+
+// Zuptos configuration must never process an unverified order.
+test("Zuptos requires its dedicated token and remains in validation mode", async () => {
+ const src=stripTypeScriptTypes(edge.slice(edge.indexOf("async function verifyProvider("),edge.indexOf("const workerHash=")),{mode:"transform"});
+ const verify=new Function("decrypt","constantTime",src+";return verifyProvider;")(async()=>"mock-token",(a,b)=>a===b);
+ const record={provider_secret_encrypted:"mock-encrypted"};
+ assert.equal(await verify("zuptos","{}",record,new Headers({"x-zuptos-token":"mock-token"}),{}),true);
+ assert.equal(await verify("zuptos","{}",record,new Headers({"x-zuptos-token":"wrong"}),{}),false);
+ assert.equal(await verify("zuptos","{}",{},new Headers({"x-zuptos-token":"mock-token"}),{}),false);
+ assert.equal(await verify("zuptos","{}",record,new Headers({}),{}),false);
+ const branch=edge.slice(edge.indexOf('if(connection.platform==="zuptos"){'),edge.indexOf('// Wiven checkout-session notifications'));
+ assert.match(branch,/zuptos_schema_validation_required/);
+ assert.match(branch,/422/);
+ assert.doesNotMatch(branch,/sendCapiSale|trackup_sales/);
+});
+test("Zuptos diagnostic records only field structure, not values", () => {
+ const fn=new Function(stripTypeScriptTypes(edge.slice(edge.indexOf("function zuptosSchema("),edge.indexOf("async function verifyProvider(")),{mode:"transform"})+";return zuptosSchema;")();
+ const shape=fn({event:"PIX_PAID",buyer:{email:"test@example.invalid",cpf:"00000000000"},price:2490});
+ assert.deepEqual(shape,{event:"string",buyer:{email:"string",cpf:"string"},price:"number"});
+ assert.doesNotMatch(JSON.stringify(shape),/example|000000|2490/);
+});
+test("Zuptos checkout domain is recognized without tagging the dashboard", () => {
+ const site=readFileSync(new URL("../../../public/trackup-site.js",import.meta.url),"utf8");
+ const provider=new Function(site.slice(site.indexOf("  function provider("),site.indexOf("  function checkoutUrl("))+";return provider;")();
+ assert.equal(provider(new URL("https://app.zuptos.com.br/checkout/test")),"zuptos");
+ assert.equal(provider(new URL("https://app.zuptos.com.br/dashboard")),"");
+ assert.equal(provider(new URL("https://evil.example/checkout/zuptos")),"");
+});

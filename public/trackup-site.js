@@ -104,6 +104,7 @@
     if(h==="pay.cakto.com.br"||h.endsWith(".cakto.com.br"))return "cakto";
     if(h==="pay.hotmart.com"||h.endsWith(".hotmart.com"))return "hotmart";
     if(h==="checkout.wiven.com.br"||h.endsWith(".wiven.com.br"))return "wiven";
+    if(h==="app.zuptos.com.br"&&/^\/checkout(?:\/|$)/.test(url.pathname))return "zuptos";
     if(h.indexOf("vega")!==-1||h==="checkout.evangelhokids.cloud"||h==="checkout.kitpro.store"||h.endsWith(".kitpro.store"))return "vega";
     return "";
   }
