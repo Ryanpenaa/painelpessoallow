@@ -49,11 +49,11 @@ const initial=["spend","purchase_value","purchases","meta_roas","meta_cpa","cpc"
 const storage="trackup.dashboard.layout.v3";
 const colors=["#2563eb","#06b6d4","#6366f1","#0ea5e9","#8b5cf6","#14b8a6","#f59e0b"];
 const stringList=(values:unknown[])=>values.filter((x):x is string=>typeof x==="string");
-const formatMoney=(v:number,currency:string)=>formatCurrencyInBRL(v,currency);
+const formatMoney=(v:number,currency:string,usdRate:number)=>formatCurrencyInBRL(v,currency,usdRate);
 const formatCount=(v:number)=>new Intl.NumberFormat("pt-BR",{maximumFractionDigits:0}).format(v);
-function formatMetric(metric:Metric,value:number|null,currency:string){
+function formatMetric(metric:Metric,value:number|null,currency:string,usdRate:number){
   if(value===null||!Number.isFinite(value))return "—";
-  if(metric.format==="money")return formatMoney(value,currency);
+  if(metric.format==="money")return formatMoney(value,currency,usdRate);
   if(metric.format==="percent")return value.toFixed(2)+"%";
   if(metric.format==="ratio")return value.toFixed(2)+(metric.id==="frequency"?"":"x");
   return formatCount(value);
@@ -65,6 +65,7 @@ type Props={
   accountName:string;
   enabledAccountCount:number;
   currency:string;
+  usdRate:number;
   hide:boolean;
   onManageAccounts:()=>void;
   productSlices?:Slice[];
@@ -105,7 +106,7 @@ function PurchasesPie({title,data,note}:{title:string;data?:Slice[];note:string}
     <p className="max-w-sm text-center text-[11px] leading-relaxed text-slate-500">{note}</p>
   </div>;
 }
-export default function TrackupDashboard({summary,accountId,accountName,enabledAccountCount,currency,hide,onManageAccounts,productSlices,paymentSlices,cloudLayout,cloudReady,onSaveCloudLayout}:Props){
+export default function TrackupDashboard({summary,accountId,accountName,enabledAccountCount,currency,usdRate,hide,onManageAccounts,productSlices,paymentSlices,cloudLayout,cloudReady,onSaveCloudLayout}:Props){
   const [order,setOrder]=useState<WidgetId[]>(catalog);
   const [active,setActive]=useState<WidgetId[]>(initial);
   const [loaded,setLoaded]=useState(false);
@@ -221,7 +222,7 @@ export default function TrackupDashboard({summary,accountId,accountName,enabledA
           onDrop={e=>{e.preventDefault();move(e.dataTransfer.getData("text/plain")||dragFrom.current||"",id);dragFrom.current=null;}}
           className={cardCls+(chart?" sm:col-span-2 lg:col-span-2 2xl:col-span-3":"")+(hovered===id?" ring-2 ring-blue-400":"")}>
           {widgetHeader(id)}
-          {metric?<><div className="text-2xl font-bold tabular-nums text-[#102142]">{hide?"••••":summary&&accountId?formatMetric(metric,metric.get(summary),currency):"—"}</div><div className="mt-2 text-[11px] leading-5 text-slate-400">{metric.origin==="meta"?"Meta Ads Insights · "+(metric.id==="purchases"||metric.id==="purchase_value"||metric.id==="checkouts"?"conversões atribuídas":"métricas da conta"):"Aguardando checkout"}</div></>:
+          {metric?<><div className="text-2xl font-bold tabular-nums text-[#102142]">{hide?"••••":summary&&accountId?formatMetric(metric,metric.get(summary),currency,usdRate):"—"}</div><div className="mt-2 text-[11px] leading-5 text-slate-400">{metric.origin==="meta"?"Meta Ads Insights · "+(metric.id==="purchases"||metric.id==="purchase_value"||metric.id==="checkouts"?"conversões atribuídas":"métricas da conta"):"Aguardando checkout"}</div></>:
            id==="funnel"?<ConversionFunnel summary={accountId?summary:null}/>:
            id==="product_pie"?<PurchasesPie title="Compras por produto" data={productSlices??[]} note="Aguardando dados de produtos vendidos via Cakto, Vega, Appmax ou outro checkout. A Meta não identifica o produto de cada compra desta integração."/>:
            <PurchasesPie title="Cartão, Pix e outros pagamentos" data={paymentSlices??[]} note="Aguardando dados da forma de pagamento via webhook do checkout. A Meta Ads não informa se uma compra foi Pix ou cartão."/>}

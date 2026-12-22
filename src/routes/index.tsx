@@ -1,4 +1,5 @@
-import { formatCurrencyInBRL, USD_BRL_RATE } from "../lib/currency";
+import { formatCurrencyInBRL, fxDate, periodFx } from "../lib/currency";
+import { useArqRates } from "../hooks/use-arq-rates";
 import { createFileRoute } from "@tanstack/react-router";
 import TrackupDashboard, { type MetaDashboardSummary } from "../components/TrackupDashboard";
 import CheckoutIntegrations from "../components/CheckoutIntegrations";
@@ -35,6 +36,7 @@ function Home() {
   const logDate=(iso:string)=>new Date(iso).toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"});
 
   const [period, setPeriod] = useState("Hoje");
+  const fx = useArqRates();
   const [cards, setCards] = useState<string[]>(defaults);
   const [cols, setCols] = useState<string[]>(defaultCols);
   const [edit, setEdit] = useState<"cards" | "cols" | null>(null);
@@ -562,7 +564,22 @@ function Home() {
     (!showSelectedOnly||chosenIds.includes(item.id))
   );
   const sum=(key:"spend"|"clicks"|"impressions")=>summary?.[key]??0;
-  const money=(value:number,currency="BRL")=>formatCurrencyInBRL(value,currency);
+  const fxRange=rangeDates();
+  const periodQuote=periodFx(fx.rates,fxRange.since,fxRange.until);
+  const fxToday=fxDate();
+  const todayQuote=periodFx(fx.rates,fxToday,fxToday);
+  const money=(value:number,currency="BRL")=>formatCurrencyInBRL(value,currency,periodQuote.rate);
+  const moneyToday=(value:number,currency="BRL")=>formatCurrencyInBRL(value,currency,todayQuote.rate);
+  const fmtRate=(n:number)=>n.toLocaleString("pt-BR",{minimumFractionDigits:2,maximumFractionDigits:4});
+  const fmtDate=(d:string)=>d.split("-").reverse().join("/");
+  const fxBanner=<div className={"flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs "+(fx.status==="offline"||todayQuote.capturedDays===0?"border-amber-200 bg-amber-50 text-amber-800":"border-blue-200 bg-blue-50 text-blue-800")}>
+    <div className="space-y-1">
+      <div className="font-semibold">Dólar ARQ hoje: US$ 1 ≈ R$ {fmtRate(todayQuote.rate)} · {todayQuote.capturedDays>0?"cotação registrada em "+fmtDate(fxToday):todayQuote.lastQuoteDate?"última cotação de "+fmtDate(todayQuote.lastQuoteDate):"referência manual anterior (R$ 6,20)"}</div>
+      <div>Fonte: <a href="https://dolarhoy.net/brasil/" target="_blank" rel="noreferrer" className="underline">DolarHoy · taxa de venda ARQ</a> (referência estimada). {fx.status==="loading"?"Consultando…":fx.status==="offline"?"Consulta indisponível; mantendo histórico em cache.":"Atualização automática diária."} Contas em BRL não são convertidas.</div>
+      {periodQuote.days>1?<div>Período selecionado: média diária estimada de R$ {fmtRate(periodQuote.rate)} ({periodQuote.capturedDays}/{periodQuote.days} dias com taxa registrada). {periodQuote.legacyDays>0?periodQuote.legacyDays+" dia(s) com referência antiga. ":""}{periodQuote.carriedDays>0?periodQuote.carriedDays+" dia(s) com última taxa disponível. ":""}Não ponderada pelo gasto de cada dia.</div>:<div>Período selecionado: R$ {fmtRate(periodQuote.rate)} · {periodQuote.capturedDays>0?"taxa registrada":periodQuote.lastQuoteDate?"última taxa de "+fmtDate(periodQuote.lastQuoteDate):"referência anterior; sem histórico ARQ para essa data"}.</div>}
+    </div>
+    <button type="button" className="rounded border border-current px-2 py-1 font-semibold" onClick={fx.refresh}>Consultar cotação</button>
+  </div>;
   const currency=adAccounts.find(a=>a.id===selectedAccount)?.currency||"BRL";
   const metricValue=(name:string)=>{
     if(!summary||!visibleAccounts.some(a=>a.id===selectedAccount))return "—";
@@ -654,15 +671,15 @@ function Home() {
       <main className="min-w-0 flex-1 p-4 md:p-7">
         <header className="mb-5 flex flex-wrap items-center gap-3"><button className={btn+" md:hidden"} onClick={()=>setMobile(true)} aria-label="Abrir menu"><Menu size={18}/></button><h1 className="mr-auto text-xl font-bold md:text-2xl">{page==="Painel"?"Dashboard Principal":page}</h1>{page==="Painel"&&<div className="flex flex-wrap gap-1">{periods.map(p=><button className={btn+(period===p?" border-blue-500 bg-blue-50 text-blue-700":"")} key={p} onClick={()=>setPeriod(p)}>{p}</button>)}</div>}</header>
         {page==="Painel"&&<div className="space-y-4">
-          <div className="text-xs text-blue-800 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 font-semibold">Cotação aplicada aos anúncios em USD: US$ 1 = R$ {USD_BRL_RATE.toFixed(2).replace(".", ",")} · Valores de contas em BRL não são convertidos.</div>
-          <div className="flex flex-wrap items-center gap-2">{period==="Personalizado"&&<><input aria-label="Data inicial" type="date" className={input} value={since} onChange={e=>setSince(e.target.value)}/><input aria-label="Data final" type="date" className={input} value={until} onChange={e=>setUntil(e.target.value)}/></>}<select aria-label="Produto" className={input} value={chosenProduct} onChange={e=>setChosenProduct(e.target.value)}><option value="">Todos os produtos</option>{checkoutProducts.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select><select aria-label="Conta" className={input} value={visibleAccounts.some(a=>a.id===selectedAccount)?selectedAccount:""} onChange={e=>setSelectedAccount(e.target.value)} disabled={!visibleAccounts.length}><option value="">{visibleAccounts.length?"Selecione uma conta":"Nenhuma conta ativada"}</option>{visibleAccounts.map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select><button className={btn} onClick={()=>{refresh();void loadSummary();void loadCampaigns();}}><RefreshCw className="inline" size={15}/> Atualizar</button><button className={btn} onClick={()=>setHide(!hide)} aria-label={hide?"Mostrar valores":"Ocultar valores"}>{hide?<Eye size={16}/>:<EyeOff size={16}/>}</button><button className={btn} onClick={()=>document.getElementById("trackup-metrics-customizer")?.scrollIntoView({behavior:"smooth",block:"start"})}><Pencil className="inline" size={15}/> Personalizar métricas</button><button disabled title="Aguardando dados reais" className={btn}><Download className="inline" size={15}/> Exportar</button></div>
+          {fxBanner}
+          <div className="flex flex-wrap items-center gap-2">{period==="Personalizado"&&<><input aria-label="Data inicial" type="date" className={input} value={since} onChange={e=>setSince(e.target.value)}/><input aria-label="Data final" type="date" className={input} value={until} onChange={e=>setUntil(e.target.value)}/></>}<select aria-label="Produto" className={input} value={chosenProduct} onChange={e=>setChosenProduct(e.target.value)}><option value="">Todos os produtos</option>{checkoutProducts.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select><select aria-label="Conta" className={input} value={visibleAccounts.some(a=>a.id===selectedAccount)?selectedAccount:""} onChange={e=>setSelectedAccount(e.target.value)} disabled={!visibleAccounts.length}><option value="">{visibleAccounts.length?"Selecione uma conta":"Nenhuma conta ativada"}</option>{visibleAccounts.map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select><button className={btn} onClick={()=>{refresh();fx.refresh();void loadSummary();void loadCampaigns();}}><RefreshCw className="inline" size={15}/> Atualizar</button><button className={btn} onClick={()=>setHide(!hide)} aria-label={hide?"Mostrar valores":"Ocultar valores"}>{hide?<Eye size={16}/>:<EyeOff size={16}/>}</button><button className={btn} onClick={()=>document.getElementById("trackup-metrics-customizer")?.scrollIntoView({behavior:"smooth",block:"start"})}><Pencil className="inline" size={15}/> Personalizar métricas</button><button disabled title="Aguardando dados reais" className={btn}><Download className="inline" size={15}/> Exportar</button></div>
 
           <div className="rounded-lg border border-slate-200 bg-white p-3 text-xs">
-            <div className="flex flex-wrap items-center gap-2"><strong>🔔 Alertas de gasto · Hoje</strong><span>{!alertsOn?"Desativados":alertsLoading?"Consultando...":alertsWarn.length+" aviso(s)"}</span><span className="text-slate-500">Limite {money(alertsCap,currency)} · Alerta {alertsPct}%</span><button className="ml-auto rounded border px-2 py-1 text-blue-700" onClick={()=>setAlertsEdit(!alertsEdit)}>{alertsEdit?"Fechar":"Personalizar"}</button><button className="rounded border px-2 py-1 disabled:opacity-40" disabled={alertsLoading||!alertsOn||!selectedAccount} onClick={()=>void loadAlerts()}>Atualizar</button></div>
+            <div className="flex flex-wrap items-center gap-2"><strong>🔔 Alertas de gasto · Hoje</strong><span>{!alertsOn?"Desativados":alertsLoading?"Consultando...":alertsWarn.length+" aviso(s)"}</span><span className="text-slate-500">Limite {moneyToday(alertsCap,currency)} · Alerta {alertsPct}%</span><button className="ml-auto rounded border px-2 py-1 text-blue-700" onClick={()=>setAlertsEdit(!alertsEdit)}>{alertsEdit?"Fechar":"Personalizar"}</button><button className="rounded border px-2 py-1 disabled:opacity-40" disabled={alertsLoading||!alertsOn||!selectedAccount} onClick={()=>void loadAlerts()}>Atualizar</button></div>
             {alertsEdit&&<div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2"><label><input type="checkbox" checked={alertsOn} onChange={e=>setAlertsOn(e.target.checked)}/> Ativar</label><label>Tipo <select className={input} value={alertsLevel} onChange={e=>setAlertsLevel(e.target.value as "campaign"|"adset"|"ad")}><option value="ad">Anúncios</option><option value="adset">Conjuntos</option><option value="campaign">Campanhas</option></select></label><label>Limite diário <input className={input+" w-24"} type="number" min="0.01" step="0.5" value={alertsCap} onChange={e=>setAlertsCap(Math.max(0.01,Number(e.target.value)||0.01))}/></label><label>Avisar em % <input className={input+" w-20"} type="number" min="1" max="100" value={alertsPct} onChange={e=>setAlertsPct(Math.min(100,Math.max(1,Number(e.target.value)||1)))}/></label><label>Máximo <select className={input} value={alertsCount} onChange={e=>setAlertsCount(Number(e.target.value))}>{[3,5,10,20].map(n=><option key={n} value={n}>{n}</option>)}</select></label></div>}
             {alertsOn&&alertsError&&<p role="alert" className="mt-2 text-amber-700">{alertsError}</p>}
             {alertsOn&&!selectedAccount&&<p className="mt-2 text-slate-500">Selecione uma conta para monitorar.</p>}
-            {alertsOn&&alertsWarn.length>0&&<div className="mt-2 flex flex-wrap gap-2">{alertsWarn.map(x=><span key={x.id} className={"rounded border px-2 py-1 "+(x.spend>=alertsCap?"border-red-200 bg-red-50 text-red-800":"border-amber-200 bg-amber-50 text-amber-800")}><strong>{x.name}</strong> · {money(x.spend,currency)} / {money(alertsCap,currency)} ({Math.round(x.spend/alertsCap*100)}%)</span>)}</div>}
+            {alertsOn&&alertsWarn.length>0&&<div className="mt-2 flex flex-wrap gap-2">{alertsWarn.map(x=><span key={x.id} className={"rounded border px-2 py-1 "+(x.spend>=alertsCap?"border-red-200 bg-red-50 text-red-800":"border-amber-200 bg-amber-50 text-amber-800")}><strong>{x.name}</strong> · {moneyToday(x.spend,currency)} / {moneyToday(alertsCap,currency)} ({Math.round(x.spend/alertsCap*100)}%)</span>)}</div>}
             <p className="mt-1 text-slate-400">Gasto de hoje por item, na conta selecionada. Apenas alertas visuais; não pausa anúncios. Dados da Meta podem ter atraso.</p>
           </div>
           <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600">
@@ -686,6 +703,7 @@ function Home() {
   accountName={visibleAccounts.find(a=>a.id===selectedAccount)?.name||""}
   enabledAccountCount={visibleAccounts.length}
   currency={currency}
+  usdRate={periodQuote.rate}
   hide={hide}
   onManageAccounts={()=>{setPage("Integrações");setIntegration("Facebook Ads");}}
   productSlices={checkoutStats?.product_pie||[]}
@@ -721,6 +739,7 @@ function Home() {
           </section>
         </div>}
         {page==="Campanhas"&&<div className="space-y-4">
+          {fxBanner}
           <div className="flex overflow-x-auto border-b border-[#dce3f1]">
             {["Contas","Campanhas","Conjuntos","Anúncios"].map(t=><button key={t} onClick={()=>{if(t==="Conjuntos"){const selected=selectedEntities[selectionKey("campaign")]||[];setCampaignFocus(selected.length===1?selected[0]:"");setAdsetFocus("");}else if(t==="Anúncios"){const campaignsSelected=selectedEntities[selectionKey("campaign")]||[];const adsetsSelected=selectedEntities[selectionKey("adset")]||[];if(tab==="Campanhas"){setCampaignFocus(campaignsSelected.length===1?campaignsSelected[0]:"");setAdsetFocus("");}else if(tab==="Conjuntos"){setAdsetFocus(adsetsSelected.length===1?adsetsSelected[0]:"");}}setTab(t);setShowSelectedOnly(false);}} className={"whitespace-nowrap border-b-2 px-5 py-3 text-sm "+(tab===t?"border-blue-600 font-semibold text-blue-600":"border-transparent text-slate-500")}>{t}</button>)}
           </div>
@@ -771,14 +790,14 @@ function Home() {
   if(column==="Status")return a.account_status===1?"Ativa":"Status "+a.account_status;
   if(column==="Gasto / Limite diário")return <div className="min-w-44 space-y-1">
     <div className="flex items-center justify-between gap-2">
-      <span className="font-semibold">{item?.today?money(spent??0,a.currency):item?.error?"Indisponível":"Carregando..."}</span>
-      <span className="text-slate-500">/ {limit!==null?money(limit,a.currency):"sem teto definido"}</span>
+      <span className="font-semibold">{item?.today?moneyToday(spent??0,a.currency):item?.error?"Indisponível":"Carregando..."}</span>
+      <span className="text-slate-500">/ {limit!==null?moneyToday(limit,a.currency):"sem teto definido"}</span>
     </div>
     {limit!==null&&limit>0&&item?.today&&<div className="h-2 overflow-hidden rounded-full bg-slate-100"><div className={"h-full rounded-full "+((spent??0)>=limit?"bg-red-500":(spent??0)>=limit*.8?"bg-amber-500":"bg-blue-500")} style={{width:Math.min(100,Math.max(0,(spent??0)/limit*100))+"%"}}/></div>}
     <div className="flex items-center gap-2 text-[10px] text-slate-500"><span>{manual?"Teto manual":limit!==null?"Soma dos orçamentos diários":"Orçamento da conta não disponível"}</span><button className="font-semibold text-blue-700 underline" onClick={()=>{setEditingAccountCap(a.id);setAccountCapInput(manual?String(accountCaps[a.id]):"");}}>Definir teto</button></div>
     {item?.error&&<span title={item.error} className="text-amber-700">Erro de consulta</span>}
   </div>;
-  if(column==="Orçamento")return limit!==null?money(limit,a.currency)+(manual?" / dia (manual)":" / dia (campanhas)"):"Sem orçamento diário consolidado";
+  if(column==="Orçamento")return limit!==null?moneyToday(limit,a.currency)+(manual?" / dia (manual)":" / dia (campanhas)"):"Sem orçamento diário consolidado";
   if(column==="Gasto")return stats?money(stats.spend,a.currency):item?.error?"Indisponível":"Carregando...";
   if(column==="Vendas Meta")return stats?.purchases==null?"—":stats.purchases.toLocaleString("pt-BR");
   if(column==="Faturamento")return stats?.purchase_value==null?"—":money(stats.purchase_value,a.currency);
@@ -800,13 +819,13 @@ function Home() {
                         const spent=period==="Hoje"?a.spend:todaySpendRows[a.id];
                         if(spent===undefined||!Number.isFinite(spent))return <span className="text-slate-400">{todaySpendBusy?"Carregando...":"Gasto de hoje indisponível"}</span>;
                         const ratio=Math.max(0,spent/cap);
-                        return <div className="min-w-40 space-y-1" title={"Gasto hoje: "+money(spent,currency)+" / orçamento diário: "+money(cap,currency)}>
-                          <div className="flex items-center justify-between gap-2 whitespace-nowrap"><span className="font-semibold">{money(spent,currency)} / {money(cap,currency)}</span><span className={ratio>=1?"font-semibold text-red-700":ratio>=.8?"font-semibold text-amber-700":"text-slate-500"}>{Math.round(ratio*100)}%</span></div>
+                        return <div className="min-w-40 space-y-1" title={"Gasto hoje: "+moneyToday(spent,currency)+" / orçamento diário: "+moneyToday(cap,currency)}>
+                          <div className="flex items-center justify-between gap-2 whitespace-nowrap"><span className="font-semibold">{moneyToday(spent,currency)} / {moneyToday(cap,currency)}</span><span className={ratio>=1?"font-semibold text-red-700":ratio>=.8?"font-semibold text-amber-700":"text-slate-500"}>{Math.round(ratio*100)}%</span></div>
                           <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100"><div className={"h-full rounded-full transition-all "+(ratio>=1?"bg-red-500":ratio>=.8?"bg-amber-500":"bg-blue-500")} style={{width:Math.min(100,ratio*100)+"%"}}/></div>
                           {ratio>=1&&<span className="text-[10px] font-semibold text-red-700">Orçamento diário atingido</span>}
                         </div>;
                       })():<span className="text-slate-400" title="Não há orçamento diário próprio informado para este item. Pode existir orçamento de campanha ou orçamento vitalício.">Sem limite diário próprio</span>):
-                      column==="Orçamento"?(a.daily_budget?money(Number(a.daily_budget)/100,currency)+" / dia":a.lifetime_budget?money(Number(a.lifetime_budget)/100,currency):"—"):
+                      column==="Orçamento"?(a.daily_budget?moneyToday(Number(a.daily_budget)/100,currency)+" / dia":a.lifetime_budget?moneyToday(Number(a.lifetime_budget)/100,currency):"—"):
                       column==="Gasto"?money(a.spend,currency):
                       column==="Vendas Meta"?(a.purchases===null?"—":a.purchases.toLocaleString("pt-BR")):
                       column==="Faturamento"?(a.purchase_value===null?"—":money(a.purchase_value,currency)):
