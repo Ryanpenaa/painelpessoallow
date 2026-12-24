@@ -3,8 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 const edge = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
-let fnSource = edge.slice(edge.indexOf("function originTracking("), edge.indexOf("\nasync function sendCapiSale"));
-fnSource = fnSource.replace("function originTracking(platform:string,raw:any)", "function originTracking(platform,raw)").replaceAll("(n:string)", "(n)").replaceAll("(name:string)", "(name)");
+const fnSource = stripTypeScriptTypes(edge.slice(edge.indexOf("// Accept both Meta UTM layouts"), edge.indexOf("\nasync function enrichTracking")), {mode:"transform"});
 const obj = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 const text = (value) => typeof value === "string" ? value : String(value ?? "");
 const originTracking = new Function("obj", "text", "URLSearchParams", fnSource + "; return originTracking;")(obj, text, URLSearchParams);
@@ -63,7 +62,7 @@ test("the public tracker sends PageView, ViewContent and InitiateCheckout, never
 });
 
 import {stripTypeScriptTypes} from "node:module";
-const source=edge.slice(edge.indexOf("const workerHash="),edge.indexOf("function originTracking("));
+const source=edge.slice(edge.indexOf("const workerHash="),edge.indexOf("// Accept both Meta UTM layouts"));
 const pureSource=stripTypeScriptTypes(source,{mode:"transform"});
 const helpers=new Function("obj","text","db","decrypt","fetch",pureSource+"; return {purchaseTime,queueEnvelope,isRetryDue,retryTransient,deliverQueued};");
 const fake=helpers(obj,text,{},async()=>"",async()=>{throw Error("must not call Meta")});
@@ -141,4 +140,50 @@ test("Zuptos checkout domain is recognized without tagging the dashboard", () =>
  assert.equal(provider(new URL("https://app.zuptos.com.br/checkout/test")),"zuptos");
  assert.equal(provider(new URL("https://app.zuptos.com.br/dashboard")),"");
  assert.equal(provider(new URL("https://evil.example/checkout/zuptos")),"");
+});
+
+
+test("legacy campaign/ad IDs in src and sck coexist with a TrackUp visit token",()=>{
+ const token="trk_mj3abcd1_0123456789abcdef";
+ const legacy=originTracking("cakto",{data:{src:"120000000000001",sck:"120000000000003",utm_campaign:"Campanha",utm_term:"Conjunto",utm_content:"Anuncio",trackup_id:token}});
+ assert.equal(legacy.visit_code,token);
+ assert.equal(legacy.campaign_id,"120000000000001");
+ assert.equal(legacy.ad_id,"120000000000003");
+ assert.equal(legacy.adset_id,"");
+});
+test("numeric UTMs map to their specific IDs, while names are preserved",()=>{
+ const ids=originTracking("vega",{data:{utm_campaign:"120000000000001",utm_term:"120000000000002",utm_content:"120000000000003"}});
+ assert.deepEqual([ids.campaign_id,ids.adset_id,ids.ad_id],["120000000000001","120000000000002","120000000000003"]);
+ const names=originTracking("vega",{data:{utm_campaign:"Campanha",utm_term:"Conjunto",utm_content:"Anuncio"}});
+ assert.deepEqual([names.campaign_id,names.adset_id,names.ad_id],["","",""]);
+ assert.equal(names.utm_campaign,"Campanha");
+});
+test("utm_id is ambiguous; dedicated IDs take priority and unresolved macros are ignored",()=>{
+ const a=originTracking("wiven",{trackProps:{utm_id:"120000000000003",ad_id:"120000000000003",campaign_id:"{{campaign.id}}"}});
+ assert.equal(a.campaign_id,"");assert.equal(a.ad_id,"120000000000003");
+ const b=originTracking("vega",{data:{utm_campaign:"120000000000009",campaign_id:"120000000000001",utm_id:"120000000000003",ad_id:"120000000000003"}});
+ assert.equal(b.campaign_id,"120000000000001");
+});
+test("checkout URL token is found even when a numeric legacy field exists",()=>{
+ const token="trk_mj3abcd1_0123456789abcdef";
+ const result=originTracking("vega",{data:{src:"120000000000001",checkout_url:"https://checkout.example/?trackup_id="+token+"&campaign_id=120000000000001&adset_id=120000000000002&ad_id=120000000000003"}});
+ assert.equal(result.visit_code,token);
+ assert.equal(result.adset_id,"120000000000002");
+});
+
+test("old Meta source and medium aliases normalize consistently",()=>{
+ const result=originTracking("vega",{data:{utm_source:"ig",utm_medium:"paid"}});
+ assert.equal(result.utm_source,"instagram");assert.equal(result.utm_medium,"paid_social");
+});
+test("names are enriched only from a unique complete hierarchy for the same product",async()=>{
+ const code=stripTypeScriptTypes(edge.slice(edge.indexOf("// Accept both Meta UTM layouts"),edge.indexOf("\nasync function sendCapiSale")),{mode:"transform"});
+ const row={campaign_id:"120000000000001",adset_id:"120000000000002",ad_id:"120000000000003"};
+ const makeDb=rows=>({from(name){assert.equal(name,"trackup_page_visits");return {select(){return this},eq(){return this},not(){return this},async limit(){return {data:rows,error:null}}}}});
+ const make=rows=>new Function("obj","text","db",code+";return {originTracking,enrichTracking};")(obj,text,makeDb(rows));
+ for(const rows of [[row,row],[row,{...row,ad_id:"120000000000004"}]]){
+  const h=make(rows);
+  const attr=h.originTracking("vega",{data:{utm_campaign:"Campanha",utm_term:"Conjunto",utm_content:"Anuncio",utm_id:"120000000000003"}});
+  const result=await h.enrichTracking("product",attr);
+  assert.equal(result.ad_id,rows[0].ad_id===rows[1].ad_id?row.ad_id:"");
+ }
 });

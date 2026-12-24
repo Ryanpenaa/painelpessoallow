@@ -19,14 +19,28 @@
   var now=Date.now();
   var session=null;
   try{session=JSON.parse(sessionStorage.getItem(storageKey)||"null");}catch{}
-  var attributionKeys=["utm_source","utm_medium","utm_campaign","utm_content","utm_term","campaign_id","adset_id","ad_id","fbclid"];
+  var attributionKeys=["utm_source","utm_medium","utm_campaign","utm_content","utm_term","utm_id","campaign_id","adset_id","ad_id","src","sck","placement","fbclid"];
   var incoming={};
   attributionKeys.forEach(function(k){var v=params.get(k);if(v)incoming[k]=v;});
-  if(!incoming.campaign_id&&params.get("utm_id"))incoming.campaign_id=params.get("utm_id");
+  // Keep utm_id separate: old links used it for either a campaign or an ad.
+  function clean(v){return typeof v==="string"&&!/\{\{|\}\}|^(undefined|null|none)$/i.test(v.trim())?v.trim():"";}
+  function id(v){return /^\d{1,30}$/.test(clean(v))?clean(v):"";}
+  function legacyId(v){return /^\d{8,30}$/.test(clean(v))?clean(v):"";}
+  attributionKeys.forEach(function(k){incoming[k]=clean(incoming[k]);if(!incoming[k])delete incoming[k];});
+  var sourceAliases={fb:"facebook",facebook:"facebook",ig:"instagram",instagram:"instagram"};
+  if(incoming.utm_source&&Object.prototype.hasOwnProperty.call(sourceAliases,incoming.utm_source.toLowerCase()))incoming.utm_source=sourceAliases[incoming.utm_source.toLowerCase()];
+  if(/^(facebook|instagram)$/.test(incoming.utm_source||"")&&/^(paid|paid_social)$/i.test(incoming.utm_medium||""))incoming.utm_medium="paid_social";
+  var oldSrc=legacyId(incoming.src),oldSck=legacyId(incoming.sck),pair=oldSrc&&oldSck&&oldSrc!==oldSck;
+  incoming.campaign_id=id(incoming.campaign_id)||id(params.get("campaignId"))||legacyId(incoming.utm_campaign)||(pair?oldSrc:"");
+  incoming.adset_id=id(incoming.adset_id)||id(params.get("adsetId"))||legacyId(incoming.utm_term);
+  incoming.ad_id=id(incoming.ad_id)||id(params.get("adId"))||legacyId(incoming.utm_content)||(pair?oldSck:"");
+  if(incoming.campaign_id===incoming.ad_id||incoming.campaign_id===incoming.adset_id)delete incoming.campaign_id;
+  if(incoming.adset_id===incoming.ad_id)delete incoming.adset_id;
+  ["campaign_id","adset_id","ad_id"].forEach(function(k){if(!incoming[k])delete incoming[k];});
   // A new ad click starts a fresh attribution session, rather than mixing campaigns.
   var previous=session&&session.attribution||{};
   var changed=!!(incoming.fbclid&&previous.fbclid&&incoming.fbclid!==previous.fbclid)||
-    ["campaign_id","adset_id","ad_id"].some(function(k){return incoming[k]&&previous[k]&&incoming[k]!==previous[k];});
+    ["campaign_id","adset_id","ad_id","utm_campaign","utm_term","utm_content"].some(function(k){return incoming[k]&&previous[k]&&incoming[k]!==previous[k];});
   if(!session||!session.code||now-(session.created||0)>86400000||changed){
     var arr=new Uint8Array(16);crypto.getRandomValues(arr);
     session={code:Array.from(arr,function(x){return x.toString(16).padStart(2,"0");}).join(""),created:now};
@@ -87,7 +101,7 @@
       fbp:cookie("_fbp"),fbc:compatibleFbc(cookie("_fbc"))||fbc,fbclid:fbclid,
       utm_source:tracked.utm_source,utm_medium:tracked.utm_medium,utm_campaign:tracked.utm_campaign,
       utm_content:tracked.utm_content,utm_term:tracked.utm_term,
-      campaign_id:tracked.campaign_id,adset_id:tracked.adset_id,ad_id:tracked.ad_id};
+      campaign_id:tracked.campaign_id,adset_id:tracked.adset_id,ad_id:tracked.ad_id,utm_id:tracked.utm_id,src:tracked.src,sck:tracked.sck};
     var payload=JSON.stringify(body);
     // sendBeacon survives immediate navigation to the external checkout.
     // text/plain avoids the cross-origin JSON preflight on click.
@@ -125,7 +139,7 @@
       url.searchParams.set("src",value);
     }
     if(!url.searchParams.has("trackup_id"))url.searchParams.set("trackup_id",value);
-    utmNames.forEach(function(k){if(tracked[k]&&!url.searchParams.has(k))url.searchParams.set(k,tracked[k]);});
+    utmNames.concat(["utm_id","placement"]).forEach(function(k){if(tracked[k]&&!url.searchParams.has(k))url.searchParams.set(k,tracked[k]);});
     ["campaign_id","adset_id","ad_id"].forEach(function(k){if(tracked[k]&&!url.searchParams.has(k))url.searchParams.set(k,tracked[k]);});
     if(fbclid&&!url.searchParams.has("fbclid"))url.searchParams.set("fbclid",fbclid);
     return url.toString();

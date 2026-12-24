@@ -248,35 +248,89 @@ async function healthData(){
  return {groups:[...groups.values()],vega_daily:[...vegaDaily.values()],as_of:new Date().toISOString(),from:start,to:today,limited:(sales||[]).length===1000};
 }
 
+// Accept both Meta UTM layouts without treating a name or click token as an entity ID.
+function trackingValue(value:unknown):string{
+ if(typeof value!=="string"&&!(typeof value==="number"&&Number.isSafeInteger(value)))return "";
+ const v=String(value).trim();
+ return !v||/\{\{|\}\}|^(undefined|null|none)$/i.test(v)?"":v.slice(0,200);
+}
+const trackingId=(v:unknown)=>/^\d{1,30}$/.test(trackingValue(v))?trackingValue(v):"";
+const legacyId=(v:unknown)=>/^\d{8,30}$/.test(trackingValue(v))?trackingValue(v):"";
+function normalizeTracking(field:(name:string)=>string){
+ const rawSource=field("utm_source"),rawMedium=field("utm_medium");
+ const sourceAliases:Record<string,string>={fb:"facebook",facebook:"facebook",ig:"instagram",instagram:"instagram"};
+ const utm_source=Object.prototype.hasOwnProperty.call(sourceAliases,rawSource.toLowerCase())?sourceAliases[rawSource.toLowerCase()]:rawSource;
+ const utm_medium=/^(paid|paid_social)$/i.test(rawMedium)&&/^(facebook|instagram)$/.test(utm_source)?"paid_social":rawMedium;
+ const utm_campaign=field("utm_campaign"),utm_term=field("utm_term"),utm_content=field("utm_content");
+ const src=legacyId(field("src")),sck=legacyId(field("sck"));
+ // Old Cakto links put the Meta campaign/ad IDs in src/sck. Accept the
+ // pair only, never a lone numeric checkout/provider code.
+ const legacyPair=!!src&&!!sck&&src!==sck;
+ const campaign_id=trackingId(field("campaign_id"))||trackingId(field("campaignId"))||legacyId(utm_campaign)||(legacyPair?src:"");
+ const adset_id=trackingId(field("adset_id"))||trackingId(field("adsetId"))||legacyId(utm_term);
+ const ad_id=trackingId(field("ad_id"))||trackingId(field("adId"))||legacyId(utm_content)||(legacyPair?sck:"");
+ // utm_id historically held either campaign.id or ad.id. Keep it only
+ // as a candidate for corroboration; never promote it blindly.
+ return {utm_source,utm_medium,utm_campaign,utm_term,utm_content,campaign_id:campaign_id&&(campaign_id!==ad_id&&campaign_id!==adset_id)?campaign_id:"",adset_id:adset_id&&adset_id!==ad_id?adset_id:"",ad_id,utm_id:legacyId(field("utm_id"))};
+}
+
 function originTracking(platform:string,raw:any){
- const root=obj(raw),d=obj(root.data);
- const x=Object.keys(d).length?d:root;
- if(platform==="wiven"){
-  const tx=obj(root.transaction);
-  const props={...obj(tx.trackProps),...obj(root.trackProps)};
-  let params=new URLSearchParams();
-  try{params=new URL(text(root.checkoutUrl)).searchParams;}catch{}
-  const field=(n:string)=>text(props[n]||params.get(n)||"").slice(0,200);
-  const candidate=field("sck")+" "+field("src")+" "+field("xcod")+" "+field("click_id")+" "+field("trackup_id");
-  const token=candidate.match(/(?:tu_[a-f0-9]{24,64}|trk_[a-z0-9_]{18,60})/i)?.[0]||null;
-  const visitCode=token?.toLowerCase().startsWith("tu_")?token.slice(3):token;
-  return {visit_code:visitCode,utm_campaign:field("utm_campaign"),campaign_id:field("campaign_id"),adset_id:field("adset_id"),ad_id:field("ad_id")};
- }
- const checkout=obj(x.checkout),tracking=obj(x.tracking),utms=obj(x.utm);
- const px=obj(x.purchase),hm=obj(px.origin);
- const src=text(checkout.src||x.src||tracking.src||utms.src||hm.src||"");
- const sck=text(checkout.sck||x.sck||tracking.sck||utms.sck||hm.sck||"");
- const xcod=text(hm.xcod||x.xcod||checkout.xcod||"");
- const clickId=text(checkout.click_id||x.click_id||tracking.click_id||utms.click_id||"");
- const trackupId=text(checkout.trackup_id||x.trackup_id||tracking.trackup_id||utms.trackup_id||"");
- const candidate=platform==="hotmart"?xcod||sck||clickId||trackupId:platform==="cakto"?sck||src||clickId||trackupId:src||sck||xcod||clickId||trackupId;
- const token=candidate.match(/(?:tu_[a-f0-9]{24,64}|trk_[a-z0-9_]{18,60})/i)?.[0]||null;
+ const root=obj(raw),d=obj(root.data),x=Object.keys(d).length?d:root;
+ const tx=obj(root.transaction),checkout=obj(x.checkout),purchase=obj(x.purchase);
+ const sources=[obj(root.trackProps),obj(tx.trackProps),obj(x.trackProps),checkout,x,obj(x.tracking),obj(x.utm),obj(x.utms),obj(purchase.origin),root];
+ const urls=[root.checkoutUrl,x.checkoutUrl,x.checkout_url,checkout.url,checkout.checkoutUrl,tx.checkoutUrl];
+ const queries=urls.flatMap(value=>{try{return [new URL(text(value)).searchParams];}catch{return [];}});
+ const values=(name:string)=>[...sources.map(s=>trackingValue(s[name])),...queries.map(q=>trackingValue(q.get(name)))].filter(Boolean);
+ const field=(name:string)=>values(name)[0]||"";
+ // An older src/sck value must not mask a valid TrackUp token elsewhere.
+ // Explicit trackup_id wins; other supported fields retain provider order.
+ const keys=platform==="hotmart"?["trackup_id","xcod","sck","click_id","src"]:platform==="cakto"?["trackup_id","sck","src","click_id","xcod"]:["trackup_id","src","sck","xcod","click_id"];
+ const tokens=keys.flatMap(k=>values(k)).map(v=>v.match(/(?:^|[^a-z0-9_])(tu_[a-f0-9]{24,64}|trk_[a-z0-9_]{18,60})(?![a-z0-9_])/i)?.[1]).filter(Boolean);
+ const token=tokens[0]||null;
  const visitCode=token?.toLowerCase().startsWith("tu_")?token.slice(3):token;
- const checkoutUrl=text(x.checkoutUrl||root.checkoutUrl||"");
- let query=new URLSearchParams();
- try{query=new URL(checkoutUrl).searchParams;}catch{}
- const field=(name:string)=>text(checkout[name]||x[name]||tracking[name]||utms[name]||query.get(name)||"").slice(0,200);
- return {visit_code:visitCode,utm_campaign:field("utm_campaign"),campaign_id:field("campaign_id"),adset_id:field("adset_id"),ad_id:field("ad_id")};
+ return {visit_code:visitCode,...normalizeTracking(field)};
+}
+
+async function enrichTracking(productId:string,attr:ReturnType<typeof originTracking>){
+ try{
+  // Exact product + visit ID is the strongest available evidence.
+  if(attr.visit_code){
+   const {data:visit}=await db.from("trackup_page_visits")
+    .select("campaign_id,adset_id,ad_id,utm_campaign,utm_content,utm_term")
+    .eq("product_id",productId).eq("visit_code",attr.visit_code).maybeSingle();
+   if(visit){
+    const known=normalizeTracking(k=>trackingValue(visit[k]));
+    const idKeys=["campaign_id","adset_id","ad_id"] as const;
+    if(idKeys.every(k=>!attr[k]||!known[k]||attr[k]===known[k])){
+     for(const k of [...idKeys,"utm_campaign","utm_content","utm_term"] as const)if(!attr[k]&&known[k])attr[k]=known[k];
+    }
+   }
+  }
+  // Names alone are eligible only if the exact full hierarchy is known
+  // for this product and matches one unique ID tuple. Never guess by a
+  // campaign or creative name alone, or from an arbitrary recent visit.
+  if(!attr.campaign_id||!attr.adset_id||!attr.ad_id){
+   if(attr.utm_campaign&&attr.utm_term&&attr.utm_content&&!legacyId(attr.utm_campaign)&&!legacyId(attr.utm_term)&&!legacyId(attr.utm_content)){
+    const {data:rows,error}=await db.from("trackup_page_visits").select("campaign_id,adset_id,ad_id")
+     .eq("product_id",productId).eq("utm_campaign",attr.utm_campaign).eq("utm_term",attr.utm_term).eq("utm_content",attr.utm_content)
+     .not("campaign_id","is",null).not("adset_id","is",null).not("ad_id","is",null).limit(201);
+    if(!error&&rows&&rows.length<201){
+     const tuples=new Map<string,any>();
+     for(const r of rows){
+      const c=legacyId(r.campaign_id),a=legacyId(r.adset_id),d=legacyId(r.ad_id);
+      if(c&&a&&d&&new Set([c,a,d]).size===3)tuples.set([c,a,d].join(":"),{campaign_id:c,adset_id:a,ad_id:d});
+     }
+     if(tuples.size===1){
+      const known=[...tuples.values()][0];
+      if((!attr.utm_id||[known.campaign_id,known.ad_id].includes(attr.utm_id))&&["campaign_id","adset_id","ad_id"].every(k=>!attr[k as "campaign_id"|"adset_id"|"ad_id"]||attr[k as "campaign_id"|"adset_id"|"ad_id"]===known[k])){
+       attr.campaign_id||=known.campaign_id;attr.adset_id||=known.adset_id;attr.ad_id||=known.ad_id;
+      }
+     }
+    }
+   }
+  }
+ }catch(e){console.warn("UTM enrichment unavailable",e instanceof Error?e.message:"error");}
+ return attr;
 }
 
 async function sendCapiSale(sale:any,ctx:any){
@@ -437,17 +491,21 @@ Deno.serve(async req=>{
      if(deliveryError)return json({error:"Falha ao consultar entrega"},503);
      if(delivery)return json({ok:true,duplicate:true});
     }
-   const attr=originTracking(connection.platform,data);
+   const attr=await enrichTracking(connection.product_id,originTracking(connection.platform,data));
    if(connection.platform==="wiven"){
     const {data:previous,error:previousError}=await db.from("trackup_sales").select("status,tracking_visit_code,utm_campaign,campaign_id,adset_id,ad_id").eq("connection_id",connection.id).eq("transaction_id",v.id).maybeSingle();
     if(previousError)return json({error:"Falha ao consultar transação"},500);
     if(previous){
-     if((v.status==="pending"&&previous.status!=="pending")||(["refunded","chargeback","canceled"].includes(previous.status)&&v.status==="approved"))return json({ok:true,ignored:"evento anterior ao estado atual"});
-     attr.visit_code=attr.visit_code||previous.tracking_visit_code;
-     attr.utm_campaign=attr.utm_campaign||previous.utm_campaign;
-     attr.campaign_id=attr.campaign_id||previous.campaign_id;
-     attr.adset_id=attr.adset_id||previous.adset_id;
-     attr.ad_id=attr.ad_id||previous.ad_id;
+     if(connection.platform==="wiven"&&((v.status==="pending"&&previous.status!=="pending")||(["refunded","chargeback","canceled"].includes(previous.status)&&v.status==="approved")))return json({ok:true,ignored:"evento anterior ao estado atual"});
+     const consistent=(!attr.visit_code||!previous.tracking_visit_code||attr.visit_code===previous.tracking_visit_code)&&
+      (["campaign_id","adset_id","ad_id"] as const).every(k=>!attr[k]||!previous[k]||attr[k]===previous[k]);
+     if(consistent){
+      attr.visit_code=attr.visit_code||previous.tracking_visit_code;
+      attr.utm_campaign=attr.utm_campaign||previous.utm_campaign;
+      attr.campaign_id=attr.campaign_id||previous.campaign_id;
+      attr.adset_id=attr.adset_id||previous.adset_id;
+      attr.ad_id=attr.ad_id||previous.ad_id;
+     }
     }
    }
    const cust=obj(obj(data).data).customer;

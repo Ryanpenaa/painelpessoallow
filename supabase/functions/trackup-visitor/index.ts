@@ -7,6 +7,32 @@ const utf8=new TextEncoder();
 const enc=(a:Uint8Array)=>btoa(String.fromCharCode(...a));
 async function cipher(s:string){const key=await crypto.subtle.importKey("raw",await crypto.subtle.digest("SHA-256",utf8.encode("trackup-checkout-webhooks-v1:"+secret)),{name:"AES-GCM"},false,["encrypt"]);const iv=crypto.getRandomValues(new Uint8Array(12));const buf=new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM",iv},key,utf8.encode(s)));return enc(iv)+"."+enc(buf);}
 const safe=(s:unknown,limit=220)=>typeof s==="string"?s.slice(0,limit):null;
+// Accept both Meta UTM layouts without treating a name or click token as an entity ID.
+function trackingValue(value:unknown):string{
+ if(typeof value!=="string"&&!(typeof value==="number"&&Number.isSafeInteger(value)))return "";
+ const v=String(value).trim();
+ return !v||/\{\{|\}\}|^(undefined|null|none)$/i.test(v)?"":v.slice(0,200);
+}
+const trackingId=(v:unknown)=>/^\d{1,30}$/.test(trackingValue(v))?trackingValue(v):"";
+const legacyId=(v:unknown)=>/^\d{8,30}$/.test(trackingValue(v))?trackingValue(v):"";
+function normalizeTracking(field:(name:string)=>string){
+ const rawSource=field("utm_source"),rawMedium=field("utm_medium");
+ const sourceAliases:Record<string,string>={fb:"facebook",facebook:"facebook",ig:"instagram",instagram:"instagram"};
+ const utm_source=Object.prototype.hasOwnProperty.call(sourceAliases,rawSource.toLowerCase())?sourceAliases[rawSource.toLowerCase()]:rawSource;
+ const utm_medium=/^(paid|paid_social)$/i.test(rawMedium)&&/^(facebook|instagram)$/.test(utm_source)?"paid_social":rawMedium;
+ const utm_campaign=field("utm_campaign"),utm_term=field("utm_term"),utm_content=field("utm_content");
+ const src=legacyId(field("src")),sck=legacyId(field("sck"));
+ // Old Cakto links put the Meta campaign/ad IDs in src/sck. Accept the
+ // pair only, never a lone numeric checkout/provider code.
+ const legacyPair=!!src&&!!sck&&src!==sck;
+ const campaign_id=trackingId(field("campaign_id"))||trackingId(field("campaignId"))||legacyId(utm_campaign)||(legacyPair?src:"");
+ const adset_id=trackingId(field("adset_id"))||trackingId(field("adsetId"))||legacyId(utm_term);
+ const ad_id=trackingId(field("ad_id"))||trackingId(field("adId"))||legacyId(utm_content)||(legacyPair?sck:"");
+ // utm_id historically held either campaign.id or ad.id. Keep it only
+ // as a candidate for corroboration; never promote it blindly.
+ return {utm_source,utm_medium,utm_campaign,utm_term,utm_content,campaign_id:campaign_id&&(campaign_id!==ad_id&&campaign_id!==adset_id)?campaign_id:"",adset_id:adset_id&&adset_id!==ad_id?adset_id:"",ad_id,utm_id:legacyId(field("utm_id"))};
+}
+
 Deno.serve(async req=>{
  try{
   if(req.method==="OPTIONS")return new Response(null,{status:204,headers:cors});
@@ -37,10 +63,12 @@ Deno.serve(async req=>{
   if(!productRow?.active)return reply({error:"Produto indisponível"},404);
   const ip=(req.headers.get("cf-connecting-ip")||req.headers.get("x-real-ip")||"").slice(0,65);
   const now=new Date().toISOString();
+  // New scripts send normalized IDs; older scripts can still send numeric UTMs or src/sck.
+  const attr=normalizeTracking(k=>trackingValue(data[k])||trackingValue(landing.searchParams.get(k)));
   const fields={
    product_id:product,visit_code,fbp:safe(data.fbp,200),fbc:safe(data.fbc,400),fbclid:safe(data.fbclid,350),
-   utm_source:safe(data.utm_source),utm_medium:safe(data.utm_medium),utm_campaign:safe(data.utm_campaign),utm_content:safe(data.utm_content),utm_term:safe(data.utm_term),
-   campaign_id:safe(data.campaign_id),adset_id:safe(data.adset_id),ad_id:safe(data.ad_id),
+   utm_source:attr.utm_source||null,utm_medium:attr.utm_medium||null,utm_campaign:attr.utm_campaign||null,utm_content:attr.utm_content||null,utm_term:attr.utm_term||null,
+   campaign_id:attr.campaign_id||null,adset_id:attr.adset_id||null,ad_id:attr.ad_id||null,
    landing_url:landing.origin+landing.pathname,user_agent:safe(req.headers.get("user-agent"),400),ip_encrypted:ip?await cipher(ip):null,updated_at:now
   };
   const {data:prev}=await db.from("trackup_page_visits").select("id").eq("product_id",product).eq("visit_code",visit_code).maybeSingle();
