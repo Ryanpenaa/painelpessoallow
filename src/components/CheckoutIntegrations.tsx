@@ -91,6 +91,7 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
  const [recentSales,setRecentSales]=useState<TrackedSale[]>([]);
  const [saleStatusFilter,setSaleStatusFilter]=useState("all");
  const [replaying,setReplaying]=useState<string|null>(null);
+ const [confirmReplay,setConfirmReplay]=useState<string|null>(null);
  const [replayNotice,setReplayNotice]=useState<{ok:boolean;message:string}|null>(null);
  const filteredSales=recentSales.filter(sale=>saleStatusFilter==="all"||sale.status===saleStatusFilter);
  const saleStatusLabels:Record<string,string>={approved:"Aprovado",pending:"Pagamento pendente",refused:"Recusado",refunded:"Reembolsado",chargeback:"Chargeback",canceled:"Cancelado"};
@@ -212,9 +213,8 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
   }finally{setCheckingPixel(false);}
  };
  const replaySale=async(sale:TrackedSale)=>{
-  if(!sale.replay_target||replaying)return;
-  if(!window.confirm("Enviar a compra "+sale.transaction_id+" ("+new Intl.NumberFormat("pt-BR",{style:"currency",currency:sale.currency}).format(sale.amount)+") ao novo Pixel "+sale.replay_target+"? O envio original será preservado."))return;
-  setReplaying(sale.id);setReplayNotice(null);
+  if(!sale.replay_target||replaying||confirmReplay!==sale.id)return;
+  setConfirmReplay(null);setReplaying(sale.id);setReplayNotice(null);
   try{
    const result=await fetchApi("replay_purchase",{sale_id:sale.id,pixel_id:sale.replay_target});
    setReplayNotice({ok:result.ok===true,message:result.message+(result.error_code?" Código Meta: "+result.error_code:"")});
@@ -384,7 +384,7 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
       <td className="p-3"><strong className={"block "+(sale.status==="pending"?"text-amber-700":sale.status==="approved"?"text-green-700":"text-slate-700")}>{saleStatusLabels[sale.status]||sale.status}</strong><span>{new Intl.NumberFormat("pt-BR",{style:"currency",currency:sale.currency}).format(sale.amount)}</span><span className="block text-[10px] text-slate-500">{sale.payment_method==="pix"?"Pix":sale.payment_method==="card"?"Cartão":sale.payment_method==="boleto"?"Boleto":sale.payment_method||"—"}</span><span className="block text-[10px] text-slate-400">{sale.transaction_id}</span></td>
       <td className="p-3"><span className="block break-all">{sale.utm_campaign||"—"}</span><span className="block break-all text-slate-500">{sale.campaign_id||"ID da campanha não captado"}</span></td>
       <td className="p-3">{sale.tracking_visit_code?"Sim":"Não"}</td>
-      <td className="p-3">{sale.meta_delivery==="sent"?"Enviado":sale.meta_delivery==="failed"?"Falhou":sale.meta_delivery==="pending"?"Pendente":"Não enviado"}{sale.replay_status==="sent"&&<span className="block text-green-700">Novo Pixel: recebido</span>}{sale.replay_status&&sale.replay_status!=="sent"&&<span className="block text-amber-700">Novo Pixel: {sale.replay_status==="rejected"?"rejeitado":"a confirmar"}</span>}{sale.replay_target&&<button type="button" disabled={!!replaying} onClick={()=>void replaySale(sale)} className="mt-1 block rounded-md border border-blue-200 bg-blue-50 px-2 py-1 font-semibold text-blue-800 disabled:opacity-40">{replaying===sale.id?"Reenviando…":"Reenviar ao novo Pixel"}</button>}</td>
+      <td className="p-3">{sale.meta_delivery==="sent"?"Enviado":sale.meta_delivery==="failed"?"Falhou":sale.meta_delivery==="pending"?"Pendente":"Não enviado"}{sale.replay_status==="sent"&&<span className="block text-green-700">Novo Pixel: recebido</span>}{sale.replay_status&&sale.replay_status!=="sent"&&<span className="block text-amber-700">Novo Pixel: {sale.replay_status==="rejected"?"rejeitado":"a confirmar"}</span>}{sale.replay_target&&<button type="button" disabled={!!replaying} onClick={()=>setConfirmReplay(sale.id)} className="mt-1 block rounded-md border border-blue-200 bg-blue-50 px-2 py-1 font-semibold text-blue-800 disabled:opacity-40">{replaying===sale.id?"Reenviando…":"Reenviar ao novo Pixel"}</button>}{sale.replay_target&&confirmReplay===sale.id&&<div className="mt-1 rounded-md border border-amber-200 bg-amber-50 p-2"><p className="mb-2">Enviar {sale.transaction_id} ao Pixel {sale.replay_target}? O envio anterior será preservado.</p><button type="button" disabled={!!replaying} onClick={()=>void replaySale(sale)} className="rounded-md bg-blue-600 px-2 py-1 text-white disabled:opacity-40">Confirmar reenvio</button><button type="button" onClick={()=>setConfirmReplay(null)} className="ml-1 px-2 py-1">Cancelar</button></div>}</td>
      </tr>)}</tbody>
     </table>
     {!filteredSales.length&&<p className="py-8 text-center text-xs text-slate-500">{recentSales.length?"Nenhum pagamento com este status entre os registros recentes.":"Sem vendas recebidas por webhook. Quando entrar uma compra, o TrackUp mostrará aqui a campanha identificada e a situação do envio à Meta."}</p>}
