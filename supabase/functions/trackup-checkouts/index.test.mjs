@@ -187,3 +187,56 @@ test("names are enriched only from a unique complete hierarchy for the same prod
   assert.equal(result.ad_id,rows[0].ad_id===rows[1].ad_id?row.ad_id:"");
  }
 });
+
+
+// Replacement-pixel replay retains the original approval time and is never automatic.
+const replaySource=stripTypeScriptTypes(edge.slice(edge.indexOf("function originalResponse"),edge.indexOf("async function getOwner")), {mode:"transform"});
+const replayEligibility=new Function("obj","text","RETRY_WINDOW_MS",replaySource+";return replayEligibility;")(obj,text,86400000);
+const replayNow=Date.parse("2026-12-26T12:30:00Z");
+const replaySaleRow={status:"approved",platform:"hotmart",tracking_visit_code:"real-visit"};
+const replayPixel={pixel_id:"2222222222222",enabled:true,updated_at:"2026-12-26T12:00:00Z"};
+const replayDelivery={status:"sent",pixel_id:"1111111111111",last_response:JSON.stringify({event_time:Math.floor(replayNow/1000)-3600,time_source:"provider_approval",events_received:1})};
+test("replacement replay requires an approved Hotmart sale sent to an older pixel",()=>{
+ assert.equal(replayEligibility(replaySaleRow,replayDelivery,replayPixel,replayNow).eligible,true);
+ assert.equal(replayEligibility({...replaySaleRow,status:"refunded"},replayDelivery,replayPixel,replayNow).eligible,false);
+ assert.equal(replayEligibility(replaySaleRow,{...replayDelivery,pixel_id:replayPixel.pixel_id},replayPixel,replayNow).eligible,false);
+ assert.equal(replayEligibility(replaySaleRow,replayDelivery,{...replayPixel,test_event_code:"TEST"},replayNow).eligible,false);
+ assert.equal(replayEligibility(replaySaleRow,replayDelivery,replayPixel,replayNow+86400000).eligible,false);
+});
+test("replay blocks duplicates, pending and uncertain states; rejected permits a changed configuration only",()=>{
+ const prev=JSON.parse(replayDelivery.last_response);
+ for(const status of ["sent","pending","uncertain","rejected"]){
+  const d={...replayDelivery,last_response:JSON.stringify({...prev,manual_replays:{[replayPixel.pixel_id]:{status,pixel_updated_at:replayPixel.updated_at}}})};
+  assert.equal(replayEligibility(replaySaleRow,d,replayPixel,replayNow).eligible,false);
+  const changed={...replayPixel,updated_at:"2026-12-26T12:20:00Z"};
+  assert.equal(replayEligibility(replaySaleRow,d,changed,replayNow).eligible,status==="rejected");
+ }
+});
+test("manual replay sends the real original event once and preserves successful original receipt",async()=>{
+ const sale={...replaySaleRow,id:"44e63bdb-beec-40c1-b08c-c818e651bdd0",product_id:"product",amount:16.89,currency:"EUR",transaction_id:"real-order"};
+ const eventId="trackup_purchase_"+sale.id.replace(/-/g,"");
+ const currentTime=Math.floor(Date.now()/1000)-60;
+ const original={event_time:currentTime,time_source:"provider_approval",events_received:1,fbtrace_id:"old-trace"};
+ const delivery={...replayDelivery,product_id:"product",event_id:eventId,last_response:JSON.stringify(original)};
+ const pixel={...replayPixel,access_token_encrypted:"encrypted",updated_at:new Date().toISOString()};
+ const visit={fbp:"real-fbp",fbc:"real-fbc",landing_url:"https://example.com/page",user_agent:"real-UA"};
+ const rows={trackup_sales:sale,trackup_products:{id:"product"},trackup_meta_deliveries:delivery,trackup_product_pixels:pixel,trackup_page_visits:visit};
+ const db={from(table){let change=null;const filters=[];const q={select(){return q;},update(v){change=v;return q;},eq(k,v){filters.push([k,v]);return q;},async maybeSingle(){const row=rows[table];if(change){if(filters.some(([k,v])=>row[k]!==v))return {data:null};Object.assign(row,change);}return {data:row};}};return q;}};
+ delivery.sale_id=sale.id;
+ const calls=[];
+ const fn=new Function("obj","text","RETRY_WINDOW_MS","db","OWNER","json","safeEventUrl","decrypt","safeMetaResponse","fetch",replaySource+";return replayPurchase;")(obj,text,86400000,db,"owner",(data,status=200)=>({data,status}),v=>v,async()=> "valid-token",v=>v,async(url,req)=>{calls.push({url,body:JSON.parse(req.body)});return {ok:true,status:200,json:async()=>({events_received:1,fbtrace_id:"new-trace"})};});
+ const result=await fn({sale_id:sale.id,pixel_id:pixel.pixel_id});
+ assert.equal(result.data.ok,true);
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].body.data[0].event_id,eventId);
+ assert.equal(calls[0].body.data[0].event_time,currentTime);
+ assert.equal(calls[0].body.data[0].custom_data.value,16.89);
+ assert.equal(calls[0].body.data[0].user_data.fbc,"real-fbc");
+ assert.equal(delivery.pixel_id,replayDelivery.pixel_id);
+ assert.equal(delivery.status,"sent");
+ const audit=JSON.parse(delivery.last_response);
+ assert.equal(audit.fbtrace_id,"old-trace");
+ assert.equal(audit.manual_replays[pixel.pixel_id].status,"sent");
+ assert.equal((await fn({sale_id:sale.id,pixel_id:pixel.pixel_id})).status,409);
+ assert.equal(calls.length,1);
+});

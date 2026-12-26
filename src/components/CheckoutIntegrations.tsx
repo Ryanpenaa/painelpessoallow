@@ -4,7 +4,7 @@ import {Copy,Plus,RefreshCw,ShieldCheck,Link2,CheckCircle2,AlertTriangle} from "
 const endpoint="https://ystxfmrhbqybdilmuzwc.supabase.co/functions/v1/trackup-checkouts";
 type Product={id:string;name:string;currency:string;active:boolean};
 type Connection={id:string;product_id:string;platform:string;external_product_id:string|null;webhook_url:string|null;enabled:boolean;has_provider_secret:boolean;last_event_at:string|null};
-type TrackedSale={id:string;product_name:string;platform:string;status:string;transaction_id:string;payment_method:string;amount:number;currency:string;campaign_id:string|null;utm_campaign:string|null;tracking_visit_code:string|null;meta_delivery:string;created_at:string};
+type TrackedSale={id:string;product_name:string;platform:string;status:string;transaction_id:string;payment_method:string;amount:number;currency:string;campaign_id:string|null;utm_campaign:string|null;tracking_visit_code:string|null;meta_delivery:string;created_at:string;replay_target?:string|null;replay_status?:string|null};
 type CoverageGroup={product_id:string;platform:string;total:number;measured:number;legacy:number;sent:number;failed:number;pending:number;params:Record<string,{present:number;percent:number|null}>};
 const coverageFields=[["fbp","FBP"],["fbc","FBC"],["em","E-mail"],["ph","Telefone"],["fn","Nome"],["ln","Sobrenome"],["external_id","External ID"],["client_ip_address","IP do cliente"],["client_user_agent","User Agent"],["country","País"],["ct","Cidade"],["st","Estado"],["zp","CEP"],["event_source_url","URL do evento"],["visit_match","Visita vinculada"]];
 const platforms=[{id:"cakto",name:"Cakto"},{id:"hotmart",name:"Hotmart"},{id:"vega",name:"Vega Checkout"},{id:"wiven",name:"Wiven"},{id:"zuptos",name:"Zuptos"},{id:"other",name:"Outra plataforma"}];
@@ -90,6 +90,8 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
  const [connections,setConnections]=useState<Connection[]>([]);
  const [recentSales,setRecentSales]=useState<TrackedSale[]>([]);
  const [saleStatusFilter,setSaleStatusFilter]=useState("all");
+ const [replaying,setReplaying]=useState<string|null>(null);
+ const [replayNotice,setReplayNotice]=useState<{ok:boolean;message:string}|null>(null);
  const filteredSales=recentSales.filter(sale=>saleStatusFilter==="all"||sale.status===saleStatusFilter);
  const saleStatusLabels:Record<string,string>={approved:"Aprovado",pending:"Pagamento pendente",refused:"Recusado",refunded:"Reembolsado",chargeback:"Chargeback",canceled:"Cancelado"};
  const [visitStats,setVisitStats]=useState<{visits:number;checkout_visits:number;note:string}|null>(null);
@@ -208,6 +210,17 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
   }catch(e){
    setPixelCheck({verified:false,status:"unavailable",message:e instanceof Error?e.message:"Não foi possível verificar a conexão."});
   }finally{setCheckingPixel(false);}
+ };
+ const replaySale=async(sale:TrackedSale)=>{
+  if(!sale.replay_target||replaying)return;
+  if(!window.confirm("Enviar a compra "+sale.transaction_id+" ("+new Intl.NumberFormat("pt-BR",{style:"currency",currency:sale.currency}).format(sale.amount)+") ao novo Pixel "+sale.replay_target+"? O envio original será preservado."))return;
+  setReplaying(sale.id);setReplayNotice(null);
+  try{
+   const result=await fetchApi("replay_purchase",{sale_id:sale.id,pixel_id:sale.replay_target});
+   setReplayNotice({ok:result.ok===true,message:result.message+(result.error_code?" Código Meta: "+result.error_code:"")});
+   await refresh();
+  }catch(e){setReplayNotice({ok:false,message:e instanceof Error?e.message:"Reenvio não confirmado."});await refresh();}
+  finally{setReplaying(null);}
  };
  const adParams="?utm_source=facebook&utm_medium=paid&utm_campaign={{campaign.name}}&utm_content={{ad.name}}&campaign_id={{campaign.id}}&adset_id={{adset.id}}&ad_id={{ad.id}}";
  const installCode=productId?'<script async src="https://painelpessoallow.lovable.app/trackup-site.js?product='+encodeURIComponent(productId)+'"></script>':"";
@@ -362,6 +375,7 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
   </section>
   <section className="rounded-xl border border-[#dae3f2] bg-white p-4 sm:p-5">
    <div className="mb-3 flex flex-wrap items-center justify-between gap-2"><h3 className="font-semibold">Últimas vendas e origem dos anúncios</h3><div className="flex flex-wrap items-center gap-2"><label className="text-xs text-slate-600">Status <select aria-label="Filtrar pagamentos por status" value={saleStatusFilter} onChange={e=>setSaleStatusFilter(e.target.value)} className="rounded-md border border-slate-200 bg-white px-2 py-1"><option value="all">Todos</option>{Object.entries(saleStatusLabels).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label><span className="text-xs text-slate-500">{filteredSales.length} de {recentSales.length} registros recentes</span></div></div>
+   {replayNotice&&<p role="status" className={"mb-3 rounded-lg p-3 text-xs "+(replayNotice.ok?"bg-green-50 text-green-800":"bg-amber-50 text-amber-800")}>{replayNotice.message}</p>}
    <div className="overflow-x-auto">
     <table className="w-full min-w-[720px] text-left text-xs">
      <thead className="border-b text-slate-500"><tr><th className="p-3">Produto / plataforma</th><th className="p-3">Venda</th><th className="p-3">Campanha (UTM / ID)</th><th className="p-3">Identificou visita?</th><th className="p-3">Meta CAPI</th></tr></thead>
@@ -370,7 +384,7 @@ export default function CheckoutIntegrations({session}:{session:string|null}){
       <td className="p-3"><strong className={"block "+(sale.status==="pending"?"text-amber-700":sale.status==="approved"?"text-green-700":"text-slate-700")}>{saleStatusLabels[sale.status]||sale.status}</strong><span>{new Intl.NumberFormat("pt-BR",{style:"currency",currency:sale.currency}).format(sale.amount)}</span><span className="block text-[10px] text-slate-500">{sale.payment_method==="pix"?"Pix":sale.payment_method==="card"?"Cartão":sale.payment_method==="boleto"?"Boleto":sale.payment_method||"—"}</span><span className="block text-[10px] text-slate-400">{sale.transaction_id}</span></td>
       <td className="p-3"><span className="block break-all">{sale.utm_campaign||"—"}</span><span className="block break-all text-slate-500">{sale.campaign_id||"ID da campanha não captado"}</span></td>
       <td className="p-3">{sale.tracking_visit_code?"Sim":"Não"}</td>
-      <td className="p-3">{sale.meta_delivery==="sent"?"Enviado":sale.meta_delivery==="failed"?"Falhou":sale.meta_delivery==="pending"?"Pendente":"Não enviado"}</td>
+      <td className="p-3">{sale.meta_delivery==="sent"?"Enviado":sale.meta_delivery==="failed"?"Falhou":sale.meta_delivery==="pending"?"Pendente":"Não enviado"}{sale.replay_status==="sent"&&<span className="block text-green-700">Novo Pixel: recebido</span>}{sale.replay_status&&sale.replay_status!=="sent"&&<span className="block text-amber-700">Novo Pixel: {sale.replay_status==="rejected"?"rejeitado":"a confirmar"}</span>}{sale.replay_target&&<button type="button" disabled={!!replaying} onClick={()=>void replaySale(sale)} className="mt-1 block rounded-md border border-blue-200 bg-blue-50 px-2 py-1 font-semibold text-blue-800 disabled:opacity-40">{replaying===sale.id?"Reenviando…":"Reenviar ao novo Pixel"}</button>}</td>
      </tr>)}</tbody>
     </table>
     {!filteredSales.length&&<p className="py-8 text-center text-xs text-slate-500">{recentSales.length?"Nenhum pagamento com este status entre os registros recentes.":"Sem vendas recebidas por webhook. Quando entrar uma compra, o TrackUp mostrará aqui a campanha identificada e a situação do envio à Meta."}</p>}

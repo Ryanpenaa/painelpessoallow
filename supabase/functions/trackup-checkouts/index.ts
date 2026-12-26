@@ -406,6 +406,69 @@ async function sendCapiSale(sale:any,ctx:any){
  return await deliverQueued(queued);
 }
 
+
+// Manual replay to a replacement dataset. The original successful delivery is
+// immutable in meaning; append an audit trail to its response, never reset it.
+function originalResponse(value:unknown){
+ try{return obj(JSON.parse(text(value)));}catch{return {};}
+}
+function replayEligibility(sale:any,delivery:any,pixel:any,now=Date.now()){
+ if(sale?.status!=="approved"||sale?.platform!=="hotmart"||!sale?.tracking_visit_code||delivery?.status!=="sent"||!pixel?.enabled||!pixel?.pixel_id||pixel.test_event_code||delivery.pixel_id===pixel.pixel_id)return {eligible:false,reason:"not_eligible",event_time:0};
+ const prior=originalResponse(delivery.last_response);
+ const eventTime=Number(prior.event_time);
+ if(prior.time_source!=="provider_approval"||!Number.isInteger(eventTime)||eventTime<=0||eventTime*1000>now||now-eventTime*1000>=RETRY_WINDOW_MS)return {eligible:false,reason:"original_time_unavailable_or_expired",event_time:0};
+ const previous=obj(obj(prior.manual_replays)[pixel.pixel_id]);
+ if(previous.status&&!(previous.status==="rejected"&&Date.parse(text(pixel.updated_at))>Date.parse(text(previous.pixel_updated_at))))return {eligible:false,reason:text(previous.status),event_time:eventTime};
+ return {eligible:true,reason:"ready",event_time:eventTime};
+}
+async function replayPurchase(action:any){
+ const sale_id=text(action.sale_id),target=text(action.pixel_id);
+ if(!/^[a-f0-9-]{36}$/.test(sale_id)||!/^\d{8,30}$/.test(target))return json({error:"Venda ou Pixel inválido."},400);
+ const {data:sale,error:saleErr}=await db.from("trackup_sales").select("id,product_id,platform,status,amount,currency,transaction_id,tracking_visit_code").eq("id",sale_id).maybeSingle();
+ if(saleErr||!sale)return json({error:"Venda não localizada."},404);
+ const {data:owned}=await db.from("trackup_products").select("id").eq("id",sale.product_id).eq("owner_meta_id",OWNER).maybeSingle();
+ if(!owned)return json({error:"Produto não autorizado."},403);
+ const {data:delivery,error:dErr}=await db.from("trackup_meta_deliveries").select("sale_id,product_id,pixel_id,event_id,status,last_response").eq("sale_id",sale_id).maybeSingle();
+ const {data:pixel,error:pErr}=await db.from("trackup_product_pixels").select("pixel_id,enabled,test_event_code,access_token_encrypted,updated_at").eq("product_id",sale.product_id).maybeSingle();
+ if(dErr||pErr||!pixel||!delivery||!pixel.access_token_encrypted||delivery.product_id!==sale.product_id||pixel.pixel_id!==target)return json({error:"A entrega ou o Pixel atual não corresponde à seleção."},409);
+ const eligibility=replayEligibility(sale,delivery,pixel);
+ if(!eligibility.eligible)return json({error:"Reenvio não elegível: "+eligibility.reason},409);
+ if(delivery.event_id!=="trackup_purchase_"+sale.id.replace(/-/g,"")||!Number.isFinite(Number(sale.amount))||Number(sale.amount)<=0||!/^[A-Z]{3}$/.test(sale.currency))return json({error:"Dados originais da venda inconsistentes."},409);
+ const {data:visit,error:vErr}=await db.from("trackup_page_visits").select("fbp,fbc,landing_url,user_agent,ip_encrypted").eq("product_id",sale.product_id).eq("visit_code",sale.tracking_visit_code).maybeSingle();
+ const source=safeEventUrl(visit?.landing_url);
+ if(vErr||!visit||!source||(!visit.fbc&&!visit.fbp))return json({error:"Visita original sem identificadores suficientes; reenvio cancelado."},409);
+ const user_data:any={};
+ if(visit.fbp)user_data.fbp=visit.fbp;
+ if(visit.fbc)user_data.fbc=visit.fbc;
+ if(visit.user_agent)user_data.client_user_agent=visit.user_agent;
+ if(visit.ip_encrypted)try{user_data.client_ip_address=await decrypt(visit.ip_encrypted);}catch{}
+ let token:string;
+ try{token=await decrypt(pixel.access_token_encrypted);}catch{return json({error:"Token CAPI não pôde ser lido."},409);}
+ const prior=originalResponse(delivery.last_response);
+ const record={status:"pending",attempted_at:new Date().toISOString(),pixel_updated_at:pixel.updated_at,event_time:eligibility.event_time,source:"manual_replay_original_visit"};
+ const pending=JSON.stringify({...prior,manual_replays:{...obj(prior.manual_replays),[target]:record}});
+ // The compare-and-swap claim prevents concurrent requests and preserves the old delivery.
+ const {data:claim,error:claimErr}=await db.from("trackup_meta_deliveries").update({last_response:pending}).eq("sale_id",sale_id).eq("pixel_id",delivery.pixel_id).eq("status","sent").eq("last_response",delivery.last_response).select("sale_id").maybeSingle();
+ if(claimErr||!claim)return json({error:"Outro reenvio está em andamento ou o registro mudou."},409);
+ const finish=async(status:string,meta:any)=>{
+  const result={...record,...meta,status,finished_at:new Date().toISOString()};
+  const audit=JSON.stringify({...prior,manual_replays:{...obj(prior.manual_replays),[target]:result}});
+  const {data:saved,error}=await db.from("trackup_meta_deliveries").update({last_response:audit}).eq("sale_id",sale_id).eq("pixel_id",delivery.pixel_id).eq("status","sent").eq("last_response",pending).select("sale_id").maybeSingle();
+  if(error||!saved)return json({ok:false,status:"uncertain",message:"Resposta não registrada; não reenvie sem revisar o Gerenciador de Eventos."},500);
+  return json({ok:status==="sent",status,pixel_id:target,event_id:delivery.event_id,events_received:meta.events_received||0,error_code:meta.error_code||null,error_subcode:meta.error_subcode||null,message:status==="sent"?"Meta aceitou a compra original no novo Pixel.":status==="rejected"?"Meta rejeitou o Purchase; revise o token e as permissões.":"Não foi possível confirmar a entrega. Revise a Meta antes de repetir."});
+ };
+ try{
+  // No invented customer details: use only the persisted matched visit, original
+  // transaction amount, source, approval timestamp, and original event ID.
+  const event={event_name:"Purchase",event_time:eligibility.event_time,event_id:delivery.event_id,action_source:"website",event_source_url:source,user_data,custom_data:{value:Number(sale.amount),currency:sale.currency,content_type:"product",content_ids:[sale.product_id],order_id:sale.transaction_id}};
+  const response=await fetch("https://graph.facebook.com/v24.0/"+target+"/events",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({data:[event],access_token:token}),signal:AbortSignal.timeout(12000)});
+  const result=await response.json().catch(()=>({}));
+  const meta=safeMetaResponse(result);
+  if(response.ok&&meta.events_received>0)return await finish("sent",meta);
+  return await finish(!response.ok&&response.status>=400&&response.status<500&&response.status!==429&&meta.error_code?"rejected":"uncertain",meta);
+ }catch{return await finish("uncertain",{});}
+}
+
 async function getOwner(headers:Headers){
  const raw=headers.get("authorization")?.match(/^Bearer ([0-9a-f]{64})$/i)?.[1];
  if(!raw)return false;
@@ -545,6 +608,7 @@ Deno.serve(async req=>{
   const action=obj(await req.json().catch(()=>({})));
   if(action.action==="health_authorize")return json({authorized:true});
   if(action.action==="delivery_health")return json(await healthData());
+  if(action.action==="replay_purchase")return await replayPurchase(action);
   if(action.action==="get_preferences"){
     const {data,error}=await db.from("trackup_owner_preferences")
       .select("hidden_accounts,selected_entities,dashboard_layout,updated_at")
@@ -698,12 +762,16 @@ Deno.serve(async req=>{
     const {data,error}=await db.from("trackup_sales").select("id,product_id,platform,transaction_id,status,payment_method,amount,currency,tracking_visit_code,utm_campaign,campaign_id,adset_id,ad_id,created_at").in("product_id",ids).order("created_at",{ascending:false}).limit(100);
     if(error)return json({error:"Não foi possível consultar atribuições"},500);
     const saleIds=(data||[]).map(v=>v.id);
-    const {data:deliveries}=saleIds.length?await db.from("trackup_meta_deliveries").select("sale_id,status,attempts").in("sale_id",saleIds):{data:[]};
-    const states=new Map((deliveries||[]).map(d=>[d.sale_id,{status:d.status,attempts:d.attempts}]));
+    const {data:deliveries}=saleIds.length?await db.from("trackup_meta_deliveries").select("sale_id,status,attempts,pixel_id,last_response").in("sale_id",saleIds):{data:[]};
+    const states=new Map((deliveries||[]).map(d=>[d.sale_id,d]));
+    const {data:pixels}=await db.from("trackup_product_pixels").select("product_id,pixel_id,enabled,test_event_code,updated_at").in("product_id",ids);
+    const currentPixels=new Map((pixels||[]).map(p=>[p.product_id,p]));
     return json({sales:(data||[]).map(v=>({
      ...v,product_name:names.get(v.product_id)||"Produto",
      meta_delivery:states.get(v.id)?.status||"não enviado",
      meta_attempts:states.get(v.id)?.attempts||0,
+     replay_target:replayEligibility(v,states.get(v.id),currentPixels.get(v.product_id)).eligible?currentPixels.get(v.product_id)?.pixel_id:null,
+     replay_status:obj(obj(originalResponse(states.get(v.id)?.last_response).manual_replays)[currentPixels.get(v.product_id)?.pixel_id||""]).status||null,
      campaign_attributed:!!v.campaign_id||!!v.utm_campaign,
      click_identified:!!v.tracking_visit_code
     }))});
